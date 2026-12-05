@@ -279,6 +279,8 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
     upload = ',format=nv12,hwupload' if encoder == 'h264_vaapi' else ''
     if kind == 'mp4':
         cmd += ['-map', '0:v:0', '-map', '1:a:0?', *encoder_options(device), '-threads:v', '4']
+        if encoder == 'h264_nvenc':
+            cmd += ['-pix_fmt', 'yuv420p']
         height = int(recipe['height'])
         filters = (f'scale=-2:{height}' if height else 'null') + upload
         if height or upload:
@@ -294,10 +296,14 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
             cmd += ['-map', f'[vout{i}]'] + (['-map', '1:a:0?'] if audio else [])
     else:
         cmd += ['-map', '0:v:0'] + (['-map', '1:a:0?'] if audio else [])
+    gop = int(recipe['gop'])
+    # FFmpeg's NVENC wrapper uses zero for an all-intra stream.
+    if encoder == 'h264_nvenc' and gop == 1:
+        gop = 0
     for i, variant in enumerate(variants):
         cmd += encoder_options(device, index=i, quality=16)
         cmd += [f'-threads:v:{i}', '4']
-        cmd += [f'-profile:v:{i}', 'high', f'-g:v:{i}', str(int(recipe['gop'])), f'-bf:v:{i}', '0',
+        cmd += [f'-profile:v:{i}', 'high', f'-g:v:{i}', str(gop), f'-bf:v:{i}', '0',
                 f'-force_key_frames:v:{i}', f'expr:gte(t,n_forced*{segment})', f'-b:v:{i}', variant['bitrate'],
                 f'-maxrate:v:{i}', variant['maxrate'], f'-bufsize:v:{i}', variant['bufsize']]
         if encoder == 'libx264':

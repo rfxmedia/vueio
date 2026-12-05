@@ -16,7 +16,7 @@ from app.config import get_settings
 from app.services.host_updates import host_request_json
 from app.services.media_encoding import build_command, hardware_devices, check_device
 
-_lock = threading.RLock()
+_lock = threading.Condition()
 _devices = None
 _checked_at = None
 _activity = deque(maxlen=12)
@@ -71,6 +71,8 @@ def verify_hardware(*, background=False):
     global _checking, _check_error
     with _lock:
         if _checking:
+            if not background:
+                _lock.wait_for(lambda: not _checking)
             return processing_status()
         _checking = True
         _check_error = ''
@@ -80,6 +82,7 @@ def verify_hardware(*, background=False):
         except RuntimeError:
             with _lock:
                 _checking = False
+                _lock.notify_all()
             raise HTTPException(503, 'Hardware check could not start. Try again.') from None
         return processing_status()
     return _verify_hardware()
@@ -111,6 +114,7 @@ def _verify_hardware():
     finally:
         with _lock:
             _checking = False
+            _lock.notify_all()
     return processing_status()
 
 
