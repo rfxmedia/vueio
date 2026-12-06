@@ -150,6 +150,7 @@ type="button" class="v-btn v-btn-quiet v-btn-sm" :aria-pressed="!muted" :disable
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import api from '../../lib/api'
+import { previewPollDelay } from '../../composables/useViewerMediaCore'
 import { getCanonicalMediaRefs, getMediaKind } from '../../lib/mediaEntity'
 import { formatTimecodeWithFrames } from '../../utils/formatters'
 import { exportFrameCount, exportTiming, paintExport } from '../../lib/comparisonExport'
@@ -431,7 +432,7 @@ async function loadPair(retry = false) {
         video.value.load()
         return
       }
-      pollTimer = setTimeout(poll, [1000, 2000, 5000][Math.min(polls++, 2)])
+      pollTimer = setTimeout(poll, previewPollDelay(polls++))
     } catch (exception) {
       if (current === generation && !signal.aborted) {
         const status = exception.response?.status

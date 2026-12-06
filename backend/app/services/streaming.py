@@ -176,7 +176,7 @@ def transcode_video_with_progress(input_path: Path, output_path: Path, file_path
         if attempt is None:
             return False
 
-        info = get_video_info(input_path)
+        info = get_video_info(input_path, for_processing=True)
         duration = info['duration']
         ensure_data_capacity(_estimated_mp4_output_bytes(input_path, duration))
         current_state = transcode_progress.get(file_path, {})
@@ -192,7 +192,7 @@ def transcode_video_with_progress(input_path: Path, output_path: Path, file_path
         tail = deque(maxlen=80)
         process = MediaProcess(input_path, tmp_output_path, {
             'kind': 'mp4', 'height': 0 if settings.TRANSCODE_RESOLUTION == 'source' else int(settings.TRANSCODE_RESOLUTION),
-        })
+        }, input_streams=(info,))
         transcode_processes[file_path] = process
         last_heartbeat = time.time()
         if process.stdout:

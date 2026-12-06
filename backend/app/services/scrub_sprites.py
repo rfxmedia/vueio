@@ -3,8 +3,7 @@
 One small JPEG holds a grid of evenly spaced frames from a video. Browsers
 scrub by moving the sheet behind a fixed frame, so they never decode video.
 Sheets are queued when a tracker version is added and made on demand for
-anything older. Generation is CPU only, runs one at a time at low priority,
-and prefers the 720p review proxy over the original file.
+anything older. One low-priority job runs at a time and prefers the 720p review proxy.
 """
 from __future__ import annotations
 
@@ -21,8 +20,10 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse, Response
 from PIL import Image
 
-from app.services.hls_streaming import get_hls_thumbnail_source
-from app.services.media import VIDEO_EXTENSIONS, get_video_duration_quick
+from app.services.hls_streaming import get_hls_thumbnail_source, probe_video_streams
+from app.services.media import VIDEO_EXTENSIONS
+from app.services.media_encoding import cuda_decode_options, software_decode_options
+from app.services.media_processing import cuda_environment, preferences, selected_device
 from app.services.media_resolution import scrub_sprite_cache_path_for_identity
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ FRAME_BYTES = SCRUB_FRAME_WIDTH * SCRUB_FRAME_HEIGHT * 3
 # Shorter clips are read in one pass; longer ones by seeking to each sample,
 # so the cost stays flat however long or heavy the source is.
 SEEK_SAMPLING_MIN_SECONDS = 30
+CUDA_PASS_MAX_SECONDS = 60
+CUDA_PASS_MAX_FRAMES = 1800
 PASS_TIMEOUT_SECONDS = 90
 SEEK_TIMEOUT_SECONDS = 15
 # On-demand requests share a small queue; versions added in bulk may wait longer.
@@ -70,27 +73,27 @@ def _raw_output() -> list[str]:
     return ['-an', '-sn', '-dn', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']
 
 
-def _frames_in_one_pass(source: Path, duration: float) -> list[bytes]:
+def _frames_in_one_pass(source: Path, duration: float, decode: list[str], frame_filter: str, env: dict | None) -> list[bytes]:
     # Each sample sits in the middle of its slice of the clip.
     rate = SCRUB_FRAMES / max(duration, 0.1)
     command = _ffmpeg(
-        '-threads', '2', '-i', str(source),
-        '-vf', f'fps={rate:.6f},{FRAME_FILTER}',
+        *decode, '-i', str(source),
+        '-vf', f'fps={rate:.6f},{frame_filter}',
         '-frames:v', str(SCRUB_FRAMES), *_raw_output(),
     )
-    data = subprocess.run(command, capture_output=True, timeout=PASS_TIMEOUT_SECONDS, check=True).stdout
+    data = subprocess.run(command, capture_output=True, timeout=PASS_TIMEOUT_SECONDS, check=True, env=env).stdout
     return [data[index:index + FRAME_BYTES] for index in range(0, len(data) - FRAME_BYTES + 1, FRAME_BYTES)]
 
 
-def _frames_by_seeking(source: Path, duration: float) -> list[bytes]:
+def _frames_by_seeking(source: Path, duration: float, decode: list[str], frame_filter: str, env: dict | None) -> list[bytes]:
     frames = []
     for index in range(SCRUB_FRAMES):
         seek = (index + 0.5) * duration / SCRUB_FRAMES
         command = _ffmpeg(
-            '-threads', '1', '-ss', f'{seek:.3f}', '-i', str(source),
-            '-vf', FRAME_FILTER, '-frames:v', '1', *_raw_output(),
+            *decode, '-ss', f'{seek:.3f}', '-i', str(source),
+            '-vf', frame_filter, '-frames:v', '1', *_raw_output(),
         )
-        data = subprocess.run(command, capture_output=True, timeout=SEEK_TIMEOUT_SECONDS, check=True).stdout
+        data = subprocess.run(command, capture_output=True, timeout=SEEK_TIMEOUT_SECONDS, check=True, env=env).stdout
         if len(data) >= FRAME_BYTES:
             frames.append(data[:FRAME_BYTES])
     return frames
@@ -114,12 +117,36 @@ def _save_sheet(frames: list[bytes], output: Path) -> None:
 def _render(full_path: Path, cache_identity: str, output: Path) -> bool:
     # Resolve the source when the job runs; the review proxy may be ready by then.
     source = get_hls_thumbnail_source(cache_identity) or full_path
-    duration = get_video_duration_quick(source)
+    probe = probe_video_streams(source)
+    duration = probe['duration']
     if duration <= 0:
         return False
     try:
-        sample = _frames_by_seeking if duration >= SEEK_SAMPLING_MIN_SECONDS else _frames_in_one_pass
-        frames = sample(source, duration)
+        seek = duration >= SEEK_SAMPLING_MIN_SECONDS
+        sample = _frames_by_seeking if seek else _frames_in_one_pass
+        threads = 1 if seek else 2
+        frames = []
+        # Starting CUDA costs more than it saves on a small review proxy.
+        if probe.get('cuda_decode') and probe['width'] * probe['height'] > 1920 * 1080:
+            device = selected_device(preferences())
+            if device and device.get('cuda_frames'):
+                # One NVDEC pass avoids 30 process starts on a short, high-resolution clip.
+                gpu_sample = sample
+                if duration <= CUDA_PASS_MAX_SECONDS and duration * probe['fps'] <= CUDA_PASS_MAX_FRAMES:
+                    gpu_sample = _frames_in_one_pass
+                decode = ['-threads', '1' if gpu_sample is _frames_by_seeking else '2',
+                          *cuda_decode_options(probe, device['id'].split(':')[1])]
+                scale = (f'scale_cuda={SCRUB_FRAME_WIDTH}:{SCRUB_FRAME_HEIGHT}:force_original_aspect_ratio=increase:'
+                         f'reset_sar=1:format=yuv420p,hwdownload,format=yuv420p,'
+                         f'crop={SCRUB_FRAME_WIDTH}:{SCRUB_FRAME_HEIGHT},format=rgb24')
+                try:
+                    frames = gpu_sample(source, duration, decode, scale, cuda_environment(device))
+                    if gpu_sample is _frames_by_seeking and len(frames) < SCRUB_FRAMES:
+                        frames = []
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        if not frames:
+            frames = sample(source, duration, software_decode_options(probe, threads), FRAME_FILTER, None)
     except subprocess.CalledProcessError as error:
         logger.warning('Scrub sprite failed for %s: %s', full_path.name, (error.stderr or b'').decode(errors='replace').strip()[-300:])
         return False

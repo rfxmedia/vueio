@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from app.config import get_settings
 from app.services.host_updates import host_request_json
-from app.services.media_encoding import build_command, hardware_devices, check_device
+from app.services.media_encoding import build_command, cuda_video_inputs, hardware_devices, check_device
 
 _lock = threading.Condition()
 _devices = None
@@ -88,6 +88,19 @@ def verify_hardware(*, background=False):
     return _verify_hardware()
 
 
+def cuda_environment(device):
+    # The container has a read-only root and can run under any installation UID.
+    # Share the driver's compiled kernels between the check and preview processes.
+    if not device or not device['id'].startswith('nvenc:') or 'CUDA_CACHE_PATH' in os.environ:
+        return None
+    cache = get_settings().cache_dir / 'cuda'
+    try:
+        cache.mkdir(mode=0o700, exist_ok=True)
+    except OSError:
+        return None
+    return {**os.environ, 'CUDA_CACHE_PATH': str(cache.resolve())}
+
+
 def _verify_hardware():
     global _devices, _checked_at, _checking, _check_error
     try:
@@ -95,7 +108,7 @@ def _verify_hardware():
             result = host_request_json('POST', '/media/check', {}, timeout=45)
             devices = result.get('devices', [])
         else:
-            devices = [check_device(device) for device in hardware_devices()]
+            devices = [check_device(device, env=cuda_environment(device)) for device in hardware_devices()]
         if not isinstance(devices, list) or len(devices) > 16:
             raise ValueError('Invalid hardware status.')
         for device in devices:
@@ -204,20 +217,21 @@ class RemoteProcess:
 
 class MediaProcess:
     """Popen-shaped adapter so existing leases, progress and cancellation stay in charge."""
-    def __init__(self, source, target, recipe):
+    def __init__(self, source, target, recipe, *, input_streams=()):
         self.source, self.target, self.recipe = source, Path(target), recipe
+        self.input_streams = input_streams
         self.cancelled = False
         self.guard = threading.RLock()
         self.process = None
         self.returncode = None
         self.stdout = self
         pref = preferences()
-        # Do not probe at CPU startup. Explicit GPU users are rechecked after restart.
-        if pref['mode'] == 'gpu' and _devices is None:
-            try: verify_hardware()
-            except Exception: pass
         self.device = selected_device(pref)
         if self.device and not self.device.get('capabilities', {}).get(recipe['kind'], False):
+            self.device = None
+        self.cuda_inputs = cuda_video_inputs(self.device, recipe, input_streams)
+        if (recipe['kind'] == 'thumbnail' and self.device and self.device['id'].startswith('nvenc:')
+                and input_streams and input_streams[0].get('cuda_decode') is False):
             self.device = None
         self.entry = {'id': uuid4().hex, 'kind': recipe['kind'], 'processor': 'cpu', 'device': 'CPU', 'state': 'running', 'fallback': pref['mode'] == 'gpu' and not self.device, 'started_at': time.time()}
         with _lock: _activity.appendleft(self.entry)
@@ -233,15 +247,20 @@ class MediaProcess:
         if self.device and get_settings().VUEIO_UPDATER_URL:
             self.process = RemoteProcess(self.source, self.target, self.recipe)
         else:
-            self.process = subprocess.Popen(build_command(self.source, self.target, self.recipe, self.device),
-                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            cmd = build_command(self.source, self.target, self.recipe, self.device, input_streams=self.input_streams,
+                                cuda_inputs=self.cuda_inputs)
+            self.process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                            env=cuda_environment(self.device) if self.cuda_inputs else None)
         self.entry.update(processor='gpu' if self.device else 'cpu', device=self.device['name'] if self.device else 'CPU')
 
     def _fallback(self):
         with self.guard:
             if self.cancelled:
                 return
-            self.device = None
+            if not self.cuda_inputs or self.recipe['kind'] == 'thumbnail':
+                self.device = None
+            self.cuda_inputs = ()
             self.entry['fallback'] = True
             if self.target.is_dir():
                 # Only this attempt's private staging directory, never a published cache.
@@ -252,8 +271,11 @@ class MediaProcess:
             try:
                 self._start()
             except Exception:
-                self.entry['state'] = 'failed'
-                raise
+                if self.device:
+                    self._fallback()
+                else:
+                    self.entry['state'] = 'failed'
+                    raise
 
     def __iter__(self):
         while True:
@@ -296,8 +318,8 @@ class MediaProcess:
             self.process.kill()
 
 
-def render_thumbnail(source, output, *, width, seek):
-    process = MediaProcess(source, output, {'kind': 'thumbnail', 'width': width, 'seek': seek})
+def render_thumbnail(source, output, *, width, seek, stream=None):
+    process = MediaProcess(source, output, {'kind': 'thumbnail', 'width': width, 'seek': seek}, input_streams=(stream or {},))
     def stop():
         try:
             process.terminate()

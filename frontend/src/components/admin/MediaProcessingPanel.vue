@@ -58,7 +58,7 @@
           <div v-for="job in status.activity.slice(0, 3)" :key="job.id" class="processing-job">
             <span>{{ tasks.find(task => task.kind === job.kind)?.label || 'Video preview' }}</span>
             <strong>{{ job.device }}</strong>
-            <span :class="{ 'processing-fallback': job.fallback }">{{ job.fallback ? 'CPU fallback · ' : '' }}{{ job.state }}</span>
+            <span :class="{ 'processing-fallback': job.fallback }">{{ job.fallback ? (job.processor === 'gpu' ? 'CPU decode · ' : 'CPU fallback · ') : '' }}{{ job.state }}</span>
           </div>
         </div>
       </div>

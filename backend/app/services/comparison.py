@@ -18,6 +18,7 @@ from app.db import SessionLocal
 from app.models import HorizonShotVersion, HorizonTracker, TranscodeJob
 from app.runtime_state import executor, transcode_cancel_requested, transcode_processes, transcode_progress
 from app.services.media import get_file_hash, is_video
+from app.services.media_encoding import can_decode_on_cuda
 from app.services.media_processing import MediaProcess
 from app.services.media_resolution import source_signature, transcode_cache_path_for_identity
 from app.services.storage_capacity import ensure_data_capacity
@@ -34,14 +35,23 @@ _pending: set[str] = set()
 _ERROR = 'The comparison could not be prepared. Check that both media files are online, then retry.'
 
 
+@dataclass(frozen=True)
+class VideoTiming:
+    rate: Fraction
+    duration: Fraction
+    variable_rate: bool
+    size: tuple[int, int]
+    stream: dict
+
+
 @lru_cache(maxsize=256)
-def _probe(path: str, signature: str) -> tuple[Fraction, Fraction, bool, tuple[int, int]]:
+def _probe(path: str, signature: str) -> VideoTiming:
     # The signature is part of the cache key. Never reuse metadata after replacement.
     try:
         result = subprocess.run([
             'ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-format_whitelist',
             'mov,matroska,webm,avi,mxf,mpegvideo,mpegts', '-select_streams', 'v:0', '-show_entries',
-            'stream=r_frame_rate,avg_frame_rate,nb_frames,duration,duration_ts,time_base,width,height,sample_aspect_ratio:stream_tags=DURATION:stream_side_data=rotation',
+            'stream=codec_name,pix_fmt,field_order,r_frame_rate,avg_frame_rate,nb_frames,duration,duration_ts,time_base,width,height,sample_aspect_ratio:stream_tags=DURATION:stream_side_data=rotation,displaymatrix',
             '-of', 'json', path,
         ], capture_output=True, text=True, timeout=30, check=True)
         metadata = json.loads(result.stdout)
@@ -74,7 +84,8 @@ def _probe(path: str, signature: str) -> tuple[Fraction, Fraction, bool, tuple[i
             width, height = height, width
         if not 1 <= width <= 32768 or not 1 <= height <= 32768:
             raise ValueError('Unsupported video dimensions')
-        return rate, duration, nominal in (None, '0/0') or rate != Fraction(nominal), (width, height)
+        stream['cuda_decode'] = can_decode_on_cuda(stream)
+        return VideoTiming(rate, duration, nominal in (None, '0/0') or rate != Fraction(nominal), (width, height), stream)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, ZeroDivisionError) as exc:
         raise HTTPException(422, 'Video timing could not be read. Choose another version.') from exc
 
@@ -120,10 +131,10 @@ def resolve_comparison(db, primary, secondary, *, user=None, access_role=None, s
     timing = [_probe(str(path), signature) for _, path, signature in ordered]
     # Preserve the faster source's temporal detail. Unlike equal-rate versions,
     # different-rate versions compare elapsed time, not matching frame numbers.
-    rate = max(item[0] for item in timing).limit_denominator(1001)
+    rate = max(item.rate for item in timing).limit_denominator(1001)
     if rate.numerator > 240000:
         rate = Fraction(round(float(rate) * 1000), 1000)
-    ends = [math.ceil(item[1] * rate) for item in timing]
+    ends = [math.ceil(item.duration * rate) for item in timing]
     frames = max(ends)
     recipe = {'kind': 'comparison', 'rate_n': rate.numerator, 'rate_d': rate.denominator, 'frames': frames}
     key = 'artifact:comparison:v1:' + ':'.join(item[0] for item in ordered)
@@ -135,8 +146,8 @@ def resolve_comparison(db, primary, secondary, *, user=None, access_role=None, s
     return Comparison(key, tuple(item[1] for item in ordered), tuple(item[2] for item in ordered), recipe, {
         'fps': float(rate), 'frame_count': frames,
         'end_frames': ends if primary_left else ends[::-1], 'primary_is_left': primary_left,
-        'different_frame_rates': timing[0][0] != timing[1][0] or any(item[2] for item in timing),
-        'source_sizes': [item[3] for item in (timing if primary_left else timing[::-1])],
+        'different_frame_rates': timing[0].rate != timing[1].rate or any(item.variable_rate for item in timing),
+        'source_sizes': [item.size for item in (timing if primary_left else timing[::-1])],
         'can_export': True,
     })
 
@@ -164,7 +175,8 @@ def _prepare(pair: Comparison, attempt=None):
             artwork_path = temporary.with_suffix('.png')
             artwork_path.write_bytes(pair.artwork)
             inputs = (*inputs, artwork_path)
-        process = MediaProcess(inputs, temporary, pair.recipe)
+        streams = tuple(_probe(str(path), signature).stream for path, signature in zip(pair.paths, pair.signatures))
+        process = MediaProcess(inputs, temporary, pair.recipe, input_streams=streams)
         transcode_processes[pair.key] = process
         heartbeat = time.time()
         for line in process.stdout:
@@ -180,8 +192,11 @@ def _prepare(pair: Comparison, attempt=None):
                     pass
         if process.wait() != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
             raise RuntimeError('Encoding failed')
-        actual_rate, actual_duration, _, _ = _probe(str(temporary), source_signature(temporary))
-        if actual_rate != Fraction(pair.recipe['rate_n'], pair.recipe['rate_d']) or round(actual_duration * actual_rate) != pair.recipe['frames']:
+        actual = _probe(str(temporary), source_signature(temporary))
+        expected_size = (3840, 1080) if pair.recipe['kind'] == 'comparison' else (pair.recipe['width'], pair.recipe['height'])
+        if (actual.stream['width'], actual.stream['height']) != expected_size:
+            raise RuntimeError('Unexpected output dimensions')
+        if actual.rate != Fraction(pair.recipe['rate_n'], pair.recipe['rate_d']) or round(actual.duration * actual.rate) != pair.recipe['frames']:
             raise RuntimeError('Unexpected output timing')
         with transcode_publish_guard(pair.key, attempt):
             if pair.key in transcode_cancel_requested or not owns_transcode_claim(attempt):

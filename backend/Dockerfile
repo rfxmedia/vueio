@@ -4,7 +4,7 @@ FROM python:3.11-slim-trixie@sha256:1042b61448fef4ba92d16a8c7eb4996d027568ce6479
 # Build tools stay in this stage. Runtime dependencies are resolved by Debian.
 FROM base AS media-build
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    build-essential curl pkg-config nasm xz-utils \
+    build-essential clang curl pkg-config nasm xz-utils \
     libx264-dev libx265-dev libvpx-dev libdav1d-dev libopus-dev libmp3lame-dev \
     libvorbis-dev libwebp-dev libopenjp2-7-dev libjxl-dev libva-dev libdrm-dev \
     libffmpeg-nvenc-dev libzimg-dev libsoxr-dev zlib1g-dev libbz2-dev liblzma-dev
@@ -22,11 +22,11 @@ RUN ./configure --prefix=/usr --disable-doc --disable-debug --disable-ffplay \
     --enable-libx264 --enable-libx265 --enable-libvpx --enable-libdav1d \
     --enable-libopus --enable-libmp3lame --enable-libvorbis --enable-libwebp \
     --enable-libopenjpeg --enable-libjxl --enable-libzimg --enable-libsoxr \
-    --enable-vaapi --enable-libdrm --enable-ffnvcodec --enable-nvenc --enable-nvdec \
+    --enable-vaapi --enable-libdrm --enable-cuda-llvm --enable-ffnvcodec --enable-nvenc --enable-nvdec \
     --enable-zlib --enable-bzlib --enable-lzma \
     --extra-cflags='-O2 -fstack-protector-strong -D_FORTIFY_SOURCE=3' \
     --extra-ldflags='-Wl,-z,relro,-z,now -pie' && \
-    make -j4 ffmpeg ffprobe && strip ffmpeg ffprobe
+    make -j4 ffmpeg ffprobe && ./ffmpeg -hide_banner -filters | grep -qw scale_cuda && strip ffmpeg ffprobe
 # Install a real package: do not make FFmpeg invisible to scanners or SBOMs.
 # Keep its exact source and notices with the binaries for redistribution.
 RUN mkdir -p /package/usr/bin /package/usr/share/doc/ffmpeg /package/DEBIAN debian && \
@@ -36,7 +36,7 @@ RUN mkdir -p /package/usr/bin /package/usr/share/doc/ffmpeg /package/DEBIAN debi
     ./ffmpeg -hide_banner -buildconf > /package/usr/share/doc/ffmpeg/build-configuration.txt 2>&1 && \
     printf 'Source: ffmpeg\nMaintainer: Vueio maintainers\n\nPackage: ffmpeg\nArchitecture: any\nDescription: FFmpeg for Vueio media processing\n' > debian/control && \
     depends=$(dpkg-shlibdeps -O -effmpeg -effprobe | sed -n 's/^shlibs:Depends=//p') && test -n "$depends" && \
-    printf 'Package: ffmpeg\nVersion: 7:9.0.1-0vueio1\nArchitecture: %s\nMaintainer: Vueio maintainers\nDepends: %s\nDescription: FFmpeg for Vueio media processing\n' "$(dpkg --print-architecture)" "$depends" > /package/DEBIAN/control && \
+    printf 'Package: ffmpeg\nVersion: 7:9.0.1-0vueio2\nArchitecture: %s\nMaintainer: Vueio maintainers\nDepends: %s\nDescription: FFmpeg for Vueio media processing\n' "$(dpkg --print-architecture)" "$depends" > /package/DEBIAN/control && \
     dpkg-deb --build --root-owner-group /package /build/ffmpeg.deb
 
 FROM base AS model-build

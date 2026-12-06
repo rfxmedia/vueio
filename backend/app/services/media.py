@@ -16,6 +16,7 @@ from fastapi import HTTPException, Response
 from fastapi.responses import FileResponse
 
 from app.config import get_settings
+from app.services.media_encoding import can_decode_on_cuda
 from app.services.projects import configured_project_storage_catalog, storage_root_is_available
 
 settings = get_settings()
@@ -255,7 +256,7 @@ def _first_stream(streams: list[dict], codec_type: str) -> dict | None:
     return next((stream for stream in streams if stream.get('codec_type') == codec_type), None)
 
 
-def get_video_info(path: Path) -> dict:
+def get_video_info(path: Path, *, for_processing=False) -> dict:
     try:
         result = subprocess.run([
             'ffprobe', '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', str(path)
@@ -319,6 +320,8 @@ def get_video_info(path: Path) -> dict:
             'fps': round(fps, 2),
             'resolution': f'{width}x{height}',
             'codec': codec,
+            **({'codec_name': (video_stream or {}).get('codec_name', ''), 'cuda_decode': can_decode_on_cuda(video_stream)}
+               if for_processing else {}),
             'bit_depth': bit_depth,
             'pixel_format': _clean_probe_value(video_stream.get('pix_fmt')) if video_stream else '',
             'color_space': _clean_probe_value(video_stream.get('color_space')) if video_stream else '',
@@ -340,11 +343,11 @@ def generate_thumbnail(media_path: Path, output_path: Path, *, width: int = THUM
     from app.services.media_processing import render_thumbnail
     temporary = output_path.with_name(f'{output_path.stem}.{uuid4().hex}.part{output_path.suffix}')
     try:
-        info = {} if is_image(media_path) else get_video_info(media_path)
+        info = {} if is_image(media_path) else get_video_info(media_path, for_processing=True)
         duration = float(info.get('duration') or 0)
         seek_time = min(max(1, duration * 0.1), duration / 2) if info.get('valid') and duration > 0 else 0
         for seek in dict.fromkeys((seek_time, 0)):
-            if render_thumbnail(media_path, temporary, width=max(320, int(width)), seek=seek) and temporary.is_file() and temporary.stat().st_size > 0:
+            if render_thumbnail(media_path, temporary, width=max(320, int(width)), seek=seek, stream=info) and temporary.is_file() and temporary.stat().st_size > 0:
                 temporary.replace(output_path)
                 return True
             temporary.unlink(missing_ok=True)

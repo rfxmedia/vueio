@@ -159,6 +159,46 @@ def encoder_options(device, *, index=None, quality=23):
     return result + [f'-qp{suffix}', str(quality)]
 
 
+def can_decode_on_cuda(stream):
+    """Use native NVDEC for supported progressive video with ordinary orientation."""
+    if not stream or stream.get('field_order') not in (None, 'unknown', 'progressive'):
+        return False
+    if any('displaymatrix' in side or side.get('rotation') for side in stream.get('side_data_list', [])):
+        return False
+    codec, pixels = stream.get('codec_name'), stream.get('pix_fmt')
+    if codec == 'hevc' and pixels in ('yuv444p', 'yuv444p10le', 'yuv444p12le'):
+        return True
+    if codec in ('hevc', 'vp9') and pixels == 'yuv420p12le':
+        return True
+    if codec in ('hevc', 'av1', 'vp9') and pixels == 'yuv420p10le':
+        return True
+    return pixels == 'yuv420p' and codec in ('h264', 'hevc', 'av1', 'vp9', 'vp8', 'mpeg1video', 'mpeg2video', 'vc1')
+
+
+def cuda_video_inputs(device, recipe, streams):
+    if not device or not device['id'].startswith('nvenc:') or device.get('cuda_frames') is False:
+        return ()
+    # Comparison geometry uses square pixels. Preserve its two-step aspect
+    # correction for anamorphic inputs, including when the other pane uses CUDA.
+    paired = recipe['kind'] in ('comparison', 'comparison_export')
+    return tuple(i for i, stream in enumerate(streams) if stream.get('cuda_decode')
+                 and (not paired or (stream.get('sample_aspect_ratio') in (None, 'N/A', '0:1', '1:1')
+                                     and not (stream['width'] % 2 or stream['height'] % 2))))
+
+
+def software_decode_options(stream, threads):
+    if stream.get('codec_name') == 'prores':
+        # Decode slices in parallel without buffering one large frame per thread.
+        return ['-threads:a', str(threads), '-thread_type:v:0', 'slice', '-threads:v:0', '0']
+    return ['-threads', str(threads)]
+
+
+def cuda_decode_options(stream, device_name):
+    # FFmpeg otherwise prefers the software-only libdav1d decoder for AV1.
+    return ['-c:v:0', stream['codec_name'], '-hwaccel:v:0', 'cuda',
+            '-hwaccel_device:v:0', device_name, '-hwaccel_output_format:v:0', 'cuda']
+
+
 def thumbnail_decode_options(device):
     if not device:
         return [], ''
@@ -175,27 +215,71 @@ def thumbnail_decode_options(device):
     return options, 'hwdownload,format=nv12,'
 
 
-def build_command(input_path, output_path, recipe, device=None, *, audio_input_path=None):
+def build_command(input_path, output_path, recipe, device=None, *, audio_input_path=None, input_streams=(), cuda_inputs=None):
     validate_recipe(recipe)
     prefix, encoder = device_options(device)
     cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error', '-y', *prefix]
     kind = recipe['kind']
+
+    if cuda_inputs is None:
+        cuda_inputs = cuda_video_inputs(device, recipe, input_streams)
+    if cuda_inputs or (encoder == 'h264_nvenc' and kind in ('comparison', 'comparison_export')):
+        cmd += ['-init_hw_device', 'cuda=preview:' + device['id'].split(':')[1]]
+
+    def decoder_options(index, default):
+        if index in cuda_inputs:
+            return ['-threads', str(default), *cuda_decode_options(input_streams[index], 'preview')]
+        return software_decode_options(input_streams[index] if index < len(input_streams) else {}, default)
+
+    if kind in ('comparison', 'comparison_export'):
+        if not isinstance(input_path, (list, tuple)) or len(input_path) != 2 + int(recipe.get('artwork', False)):
+            raise ValueError('Invalid comparison inputs.')
+        for index, source in enumerate(input_path[:2]):
+            cmd += [*decoder_options(index, 2), '-protocol_whitelist', 'file,pipe', '-format_whitelist',
+                    'mov,matroska,webm,avi,mxf,mpegvideo,mpegts', '-i', str(source)]
+    def can_stack_on_cuda(width, height):
+        # CUDA padding changes the sample aspect ratio of letterboxed panes.
+        # Keep software composition for those panes to preserve their framing.
+        return len(cuda_inputs) == 2 and all(stream['width'] * height == stream['height'] * width
+                                             for stream in input_streams[:2])
+
+    def fitted_pane(index, width, height, *, wipe=False, export=False):
+        stream = input_streams[index] if index < len(input_streams) else {}
+        square = (stream.get('sample_aspect_ratio') == '1:1' and stream.get('width', 1) % 2 == 0
+                  and stream.get('height', 1) % 2 == 0)
+        gpu = index in cuda_inputs
+        scale = 'scale_cuda' if gpu else 'scale'
+        options = ':flags=lanczos' if export else ''
+        if gpu:
+            options = ':format=yuv420p:interp_algo=' + ('lanczos' if export else 'bicubic')
+        normalize = '' if gpu or (square and not export) else 'scale=ceil(iw*sar/2)*2:ih,'
+        fit = (f'{scale}=-2:{height}{options},setsar=1' if wipe else
+               f'{scale}={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2{options}')
+        if gpu and not cuda_stack:
+            fit += ',hwdownload,format=yuv420p'
+        if wipe:
+            fit += f",crop='min(iw,{width})':{height}:(iw-ow)/2:0"
+        if not cuda_stack:
+            fit += f',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2'
+        return f'{normalize}setsar=1,{fit}'
+
+    def stack_panes(width, height, stacked):
+        if cuda_stack:
+            x, y = (0, height) if stacked else (width, 0)
+            w, h = width + x, height + y
+            # CUDA frame pools align buffers to 32 pixels. Use only the visible
+            # canvas when overlay makes a writable copy of a repeated frame.
+            return (f'[v0]pad_cuda={w}:{h}:0:0[canvas];[canvas][v1]overlay_cuda={x}:{y},'
+                    f'crop={w}:{h}:0:0,scale_cuda={w}:{h}:format=nv12:interp_algo=nearest:passthrough=0,setsar=1')
+        return '[v0][v1]' + ('vstack' if stacked else 'hstack') + '=inputs=2'
+
     if kind == 'comparison_export':
-        if not isinstance(input_path, (list, tuple)) or len(input_path) != 2 + int(recipe['artwork']):
-            raise ValueError('Invalid comparison export inputs.')
         rate = f"{recipe['rate_n']}/{recipe['rate_d']}"
         width, height = recipe['width'], recipe['height']
         pane_width = width // 2 if recipe['mode'] == 'side-by-side' and not recipe['stacked'] else width
         pane_height = height // 2 if recipe['stacked'] else height
-        # Match the export preview: height-fit wipes, contained split-view panes.
-        fit = (f'scale=-2:{pane_height}:flags=lanczos,setsar=1,'
-               f"crop='min(iw,{pane_width})':{pane_height}:(iw-ow)/2:0"
-               if recipe['mode'] == 'wipe' else
-               f'scale={pane_width}:{pane_height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos')
+        cuda_stack = recipe['mode'] == 'side-by-side' and not recipe['artwork'] and can_stack_on_cuda(pane_width, pane_height)
         duration = recipe['frames'] * recipe['rate_d'] / recipe['rate_n']
-        for source in input_path[:2]:
-            cmd += ['-threads', '2', '-protocol_whitelist', 'file,pipe', '-format_whitelist',
-                    'mov,matroska,webm,avi,mxf,mpegvideo,mpegts', '-i', str(source)]
         if recipe['artwork']:
             cmd += ['-protocol_whitelist', 'file,pipe', '-format_whitelist', 'png_pipe', '-i', str(input_path[2])]
         graph = []
@@ -204,16 +288,16 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
             # Select first, then resize one picture for a freeze. Repeating that
             # picture does not decode or scale the rest of the source footage.
             hold = f',tpad=stop_mode=clone:stop={recipe["frames"] - 1}' if recipe['freeze'] else ''
+            fit = fitted_pane(index, pane_width, pane_height, wipe=recipe['mode'] == 'wipe', export=True)
+            pixels = '' if cuda_stack else ',format=yuv420p'
             graph.append(
                 f'[{index}:v:0]setpts=PTS-STARTPTS,fps={rate}:start_time=0:round=near,'
                 f'tpad=stop_mode=clone:stop_duration=1,trim=start_frame={recipe["start_frame"]}:'
                 f'end_frame={recipe["start_frame"] + source_frames},setpts=PTS-STARTPTS,'
-                f'scale=ceil(iw*sar/2)*2:ih,setsar=1,'
-                f'{fit},'
-                f'pad={pane_width}:{pane_height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p{hold}[v{index}]'
+                f'{fit}{pixels}{hold}[v{index}]'
             )
         if recipe['mode'] == 'side-by-side':
-            graph.append('[v0][v1]' + ('vstack' if recipe['stacked'] else 'hstack') + '=inputs=2[base]')
+            graph.append(stack_panes(pane_width, pane_height, recipe['stacked']) + '[base]')
         else:
             progress = f'clip((N-1-{recipe["wipe_start"]})/{recipe["wipe_frames"] - 1},0,1)'
             eased = f'({progress}*{progress}*(3-2*{progress}))'
@@ -226,49 +310,50 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
                       f"[branded][after]overlay=0:0:enable='gte(t,{switch_time:.9f})'[composed]"]
         else:
             graph.append('[base]null[composed]')
-        graph.append('[composed]' + ('format=nv12,hwupload' if encoder == 'h264_vaapi' else 'format=yuv420p') + '[out]')
+        final_format = 'null' if cuda_stack else 'format=nv12,hwupload' if encoder == 'h264_vaapi' else 'format=yuv420p'
+        graph.append(f'[composed]{final_format}[out]')
         return cmd + ['-filter_complex_threads', '2', '-filter_complex', ';'.join(graph), '-map', '[out]', '-an',
                       '-map_metadata', '-1', '-map_chapters', '-1',
                       *encoder_options(device, quality=18), '-threads', '2', '-maxrate', '20M', '-bufsize', '20M',
                       '-frames:v', str(recipe['frames']), '-t', str(duration), '-movflags', '+faststart',
                       '-progress', 'pipe:1', '-f', 'mp4', str(output_path)]
     if kind == 'comparison':
-        if not isinstance(input_path, (list, tuple)) or len(input_path) != 2:
-            raise ValueError('A comparison needs two inputs.')
+        cuda_stack = can_stack_on_cuda(1920, 1080)
         rate = f"{recipe['rate_n']}/{recipe['rate_d']}"
         duration = recipe['frames'] * recipe['rate_d'] / recipe['rate_n']
-        for source in input_path:
-            cmd += ['-threads', '2', '-protocol_whitelist', 'file,pipe', '-format_whitelist',
-                    'mov,matroska,webm,avi,mxf,mpegvideo,mpegts', '-i', str(source)]
         graph = []
         for index in range(2):
+            fit = fitted_pane(index, 1920, 1080)
             graph.append(
-                f'[{index}:v:0]setpts=PTS-STARTPTS,scale=ceil(iw*sar/2)*2:ih,setsar=1,'
-                f'scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,'
-                f'pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps={rate}:start_time=0:round=near,'
+                f'[{index}:v:0]setpts=PTS-STARTPTS,{fit},fps={rate}:start_time=0:round=near,'
                 f'tpad=stop_mode=clone:stop_duration={duration:.9f},trim=end_frame={recipe["frames"]}[v{index}]'
             )
         upload = ',format=nv12,hwupload' if encoder == 'h264_vaapi' else ''
-        graph.append(f'[v0][v1]hstack=inputs=2{upload}[out]')
+        graph.append(stack_panes(1920, 1080, False) + upload + '[out]')
         return cmd + ['-filter_complex_threads', '2', '-filter_complex', ';'.join(graph),
                       '-map', '[out]', '-map', '0:a:0?', *encoder_options(device, quality=18),
                       '-threads', '2', '-maxrate', '12M', '-bufsize', '12M',
                       '-g', str(round(recipe['rate_n'] / recipe['rate_d'])), '-bf', '0' if encoder == 'h264_vaapi' else '2',
-                      *([] if encoder == 'h264_vaapi' else ['-pix_fmt', 'yuv420p']),
+                      *([] if encoder == 'h264_vaapi' or cuda_stack else ['-pix_fmt', 'yuv420p']),
                       '-frames:v', str(recipe['frames']), '-t', str(duration),
                       '-c:a', 'aac', '-b:a', '128k', '-af', 'asetpts=PTS-STARTPTS',
                       '-movflags', '+faststart', '-progress', 'pipe:1', '-f', 'mp4', str(output_path)]
     if kind == 'thumbnail':
-        decode, download = thumbnail_decode_options(device)
         width = int(recipe['width'])
         seek = ['-ss', str(recipe['seek'])] if recipe['seek'] > 0 else []
+        if cuda_inputs:
+            return cmd + decoder_options(0, 1) + seek + ['-i', str(input_path), '-frames:v', '1', '-vf',
+                f'scale_cuda={width}:-2:reset_sar=1:format=yuv420p,hwdownload,format=yuv420p', '-q:v', '2', str(output_path)]
+        decode, download = thumbnail_decode_options(device)
+        if not device and input_streams and input_streams[0].get('codec_name') == 'prores':
+            decode = software_decode_options(input_streams[0], 1)
         return cmd + decode + seek + ['-i', str(input_path), '-frames:v', '1', '-vf',
                               f'{download}scale=ceil(iw*sar/2)*2:ih,setsar=1,scale={width}:-2', '-q:v', '2', str(output_path)]
     # Independent readers keep audio demand from buffering the much larger
     # video packets ahead of the encoder on long, high-bitrate source files.
     # Each stream is still decoded once, with its original timestamps.
     separate_audio = kind == 'mp4' or recipe.get('has_audio', False)
-    cmd += ['-filter_threads', '4', '-filter_complex_threads', '4', '-threads', '4']
+    cmd += ['-filter_threads', '4', '-filter_complex_threads', '4', *decoder_options(0, 4)]
     if separate_audio:
         cmd += ['-an']
     if kind == 'hls':
@@ -277,20 +362,26 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
     if separate_audio:
         cmd += ['-vn', '-threads', '1', '-i', str(audio_input_path or input_path)]
     upload = ',format=nv12,hwupload' if encoder == 'h264_vaapi' else ''
+
+    def preview_scale(height, algorithm):
+        if cuda_inputs:
+            size = f'-2:{height}' if height else 'iw:ih'
+            return f'scale_cuda={size}:format=nv12:interp_algo={algorithm}'
+        return (f'scale=-2:{height}:flags={algorithm}' if height else 'null') + upload
+
     if kind == 'mp4':
         cmd += ['-map', '0:v:0', '-map', '1:a:0?', *encoder_options(device), '-threads:v', '4']
-        if encoder == 'h264_nvenc':
+        if encoder == 'h264_nvenc' and not cuda_inputs:
             cmd += ['-pix_fmt', 'yuv420p']
         height = int(recipe['height'])
-        filters = (f'scale=-2:{height}' if height else 'null') + upload
-        if height or upload:
-            cmd += ['-vf', filters]
+        if height or upload or cuda_inputs:
+            cmd += ['-vf', preview_scale(height, 'bicubic')]
         return cmd + ['-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-progress', 'pipe:1', '-f', 'mp4', str(output_path)]
     variants, audio = recipe['variants'], recipe['has_audio']
     segment = f"{recipe['segment_seconds']:.3f}".rstrip('0').rstrip('.')
     if len(variants) > 1:
         graph = [f"[0:v:0]split={len(variants)}" + ''.join(f'[vsplit{i}]' for i in range(len(variants)))]
-        graph += [f"[vsplit{i}]scale=-2:{int(v['height'])}:flags=lanczos{upload}[vout{i}]" for i, v in enumerate(variants)]
+        graph += [f"[vsplit{i}]{preview_scale(int(v['height']), 'lanczos')}[vout{i}]" for i, v in enumerate(variants)]
         cmd += ['-filter_complex', ';'.join(graph)]
         for i in range(len(variants)):
             cmd += ['-map', f'[vout{i}]'] + (['-map', '1:a:0?'] if audio else [])
@@ -308,10 +399,10 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
                 f'-maxrate:v:{i}', variant['maxrate'], f'-bufsize:v:{i}', variant['bufsize']]
         if encoder == 'libx264':
             cmd += [f'-pix_fmt:v:{i}', 'yuv420p', f'-sc_threshold:v:{i}', '0', f'-keyint_min:v:{i}', str(int(recipe['gop']))]
-        elif encoder != 'h264_vaapi':
+        elif encoder != 'h264_vaapi' and not cuda_inputs:
             cmd += [f'-pix_fmt:v:{i}', 'yuv420p']
         if len(variants) == 1:
-            cmd += [f'-vf:v:{i}', f"scale=-2:{int(variant['height'])}:flags=lanczos{upload}"]
+            cmd += [f'-vf:v:{i}', preview_scale(int(variant['height']), 'lanczos')]
         if audio:
             cmd += [f'-c:a:{i}', 'aac', f'-b:a:{i}', variant['audio_bitrate'], f'-ac:a:{i}', '2', f'-ar:a:{i}', '48000']
     output_path = Path(output_path)
@@ -321,7 +412,7 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
                   '-hls_segment_filename', str(output_path / 'segment_%v_%03d.ts'), '-progress', 'pipe:1', str(output_path / 'variant_%v.m3u8')]
 
 
-def check_device(device):
+def check_device(device, *, env=None):
     capabilities = dict.fromkeys(('thumbnail', 'mp4', 'hls', 'comparison', 'comparison_export'), False)
     result = {**device, 'encoding': False, 'thumbnails': False, 'capabilities': capabilities,
               'message': device.get('message', 'Hardware check failed. Check the host driver and GPU access. CPU remains available.')}
@@ -352,6 +443,19 @@ def check_device(device):
                 if kind == 'hls':
                     target.mkdir()
                 inputs = [source, source] if kind in ('comparison', 'comparison_export') else source
+                if kind == 'mp4' and device['id'].startswith('nvenc:'):
+                    # Load the resize kernels before accepting the first preview.
+                    # Encoding remains available if this driver only supports NVENC.
+                    try:
+                        stream = {'codec_name': 'h264', 'cuda_decode': True}
+                        check = build_command(source, target, recipe, device, input_streams=(stream,))
+                        run = subprocess.run(check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=30)
+                        result['cuda_frames'] = run.returncode == 0 and target.is_file() and target.stat().st_size > 0
+                    except (OSError, subprocess.SubprocessError):
+                        result['cuda_frames'] = False
+                    if result['cuda_frames']:
+                        capabilities[kind] = True
+                        continue
                 try:
                     run = subprocess.run(build_command(inputs, target, recipe, device),
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)

@@ -19,6 +19,7 @@ from app.config import get_settings
 from app.db import SessionLocal
 from app.models import TranscodeJob
 from app.runtime_state import executor, transcode_cancel_requested, transcode_processes, transcode_progress
+from app.services.media_encoding import can_decode_on_cuda
 from app.services.media import is_video, probe_duration_seconds
 from app.services.media_resolution import source_signature
 from app.services.media_processing import MediaProcess
@@ -260,7 +261,7 @@ def _package_has_current_profile(package_dir: Path) -> bool:
         return False
 
 
-def _probe_video_streams(input_path: Path) -> dict:
+def probe_video_streams(input_path: Path) -> dict:
     try:
         return _probe_video_generation(input_path, source_signature(input_path))
     except Exception:
@@ -317,6 +318,8 @@ def _probe_video_generation(input_path: Path, generation: str) -> dict:
         'duration': duration,
         'width': width,
         'height': height,
+        'codec_name': (video_stream or {}).get('codec_name', ''),
+        'cuda_decode': can_decode_on_cuda(video_stream),
         'fps': fps if fps > 0 else 24.0,
         'frames': frames,
         'has_audio': has_audio,
@@ -722,7 +725,7 @@ def package_video_to_hls_with_progress(input_path: Path, package_dir: Path, job_
         if attempt is None:
             return False
 
-        probe = _probe_video_streams(input_path)
+        probe = probe_video_streams(input_path)
         ensure_data_capacity(_estimated_hls_output_bytes(input_path, probe))
         duration = float(probe.get('duration') or 0)
         current_state = transcode_progress.get(job_key, {})
@@ -733,7 +736,7 @@ def package_video_to_hls_with_progress(input_path: Path, package_dir: Path, job_
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
         tail = deque(maxlen=80)
-        process = MediaProcess(input_path, tmp_dir, _hls_processing_recipe(probe))
+        process = MediaProcess(input_path, tmp_dir, _hls_processing_recipe(probe), input_streams=(probe,))
         transcode_processes[job_key] = process
         last_heartbeat = time.time()
         if process.stdout:
@@ -812,7 +815,7 @@ def ensure_hls_package_running(db: Session, *, job_key: str, input_path: Path, r
     if job and job.status == 'error' and not retry:
         return False
 
-    probe = _probe_video_streams(input_path)
+    probe = probe_video_streams(input_path)
     if has_master_playlist:
         if validate_hls_package(active_package_dir, probe):
             if not job:

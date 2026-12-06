@@ -4,7 +4,11 @@ import { appendCanonicalMediaRefs, getCanonicalMediaRefs, getMediaKind, hasCanon
 import { useDocumentVisible } from './useDocumentVisible'
 
 const STREAM_PREPARING_OVERLAY_DELAY_MS = 650
-const STREAM_POLL_DELAYS_MS = [1000, 2000, 5000]
+const PREVIEW_POLL_DELAYS_MS = [1000, 1000, 1000, 2000, 3000, 5000]
+
+export function previewPollDelay(attempt) {
+  return PREVIEW_POLL_DELAYS_MS[Math.min(attempt, PREVIEW_POLL_DELAYS_MS.length - 1)]
+}
 
 function normalizeMediaInput(input) {
   return normalizeMediaEntity(input)
@@ -475,7 +479,7 @@ export function useViewerMediaCore(ctx) {
       console.warn('Stream status poll failed')
     }
 
-    streamPollAttempt = Math.min(streamPollAttempt + 1, STREAM_POLL_DELAYS_MS.length - 1)
+    streamPollAttempt++
     startStreamPolling(statusUrl)
   }
 
@@ -483,7 +487,7 @@ export function useViewerMediaCore(ctx) {
     clearStreamPolling({ resetActiveUrl: false, resetBackoff })
     activeStreamStatusUrl = statusUrl
     if (!documentVisible.value) return
-    const delay = STREAM_POLL_DELAYS_MS[streamPollAttempt]
+    const delay = previewPollDelay(streamPollAttempt)
     streamPollTimer = setTimeout(() => {
       streamPollTimer = null
       void pollStreamStatus(statusUrl)

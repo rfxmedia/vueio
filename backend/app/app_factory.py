@@ -92,6 +92,7 @@ def create_app() -> FastAPI:
     from app.services.notifications import is_discord_provider_configured, start_notification_dispatcher
     from app.services.file_operation_journal import run_pending_file_operation_repairs
     from app.services.history_retention import prune_persistent_history
+    from app.services.media_processing import preferences as media_preferences, verify_hardware
     from app.services.transcode_lifecycle import enforce_transcode_cache_budget
     from app.services.zip_utils import cleanup_orphaned_zip_temp_files, recover_interrupted_package_jobs
     from app.services.voice_transcription import start_voice_transcription_worker
@@ -135,6 +136,8 @@ def create_app() -> FastAPI:
                 logger.info('Repaired %s pending file operation(s)', repaired)
         except Exception:
             logger.exception('Pending file operation repair failed')
+        if media_preferences()['mode'] == 'gpu':
+            await asyncio.to_thread(verify_hardware)
         if is_discord_provider_configured():
             start_notification_dispatcher()
         else:
