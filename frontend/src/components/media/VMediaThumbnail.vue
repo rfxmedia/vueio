@@ -98,6 +98,15 @@ async function refreshSource(src, { forceProbe = false } = {}) {
     return
   }
 
+  const cachedState = getThumbnailState(src)
+  if (cachedState === 'ready') {
+    isFailed.value = false
+    isPending.value = false
+    isReady.value = true
+    resolvedSrc.value = src
+    return
+  }
+
   resolvedSrc.value = ''
   isFailed.value = false
   isPending.value = false
@@ -107,13 +116,6 @@ async function refreshSource(src, { forceProbe = false } = {}) {
   // Native lazy loading is retained as a second browser-level safeguard.
   if (!canProbe()) return
 
-  const cachedState = getThumbnailState(src)
-  if (cachedState === 'ready') {
-    isPending.value = false
-    isReady.value = true
-    resolvedSrc.value = src
-    return
-  }
   if (cachedState === 'pending' && !forceProbe) {
     resolvedSrc.value = ''
     isPending.value = props.pollPending
@@ -167,6 +169,7 @@ function handleIntersection(intersecting) {
     visibleEmittedSrc = props.src
     emit('visible', props.src)
   }
+  if (isReady.value && resolvedSrc.value === props.src) return
   refreshSource(props.src)
 }
 

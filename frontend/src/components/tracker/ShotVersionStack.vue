@@ -71,8 +71,12 @@
   </div>
 </template>
 
+<script>
+let closeActiveVersionSwitcher = null
+</script>
+
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import { getMediaKind } from '../../lib/mediaEntity'
 import VMediaThumbnail from '../media/VMediaThumbnail.vue'
 import MediaScrubPreview from '../media/MediaScrubPreview.vue'
@@ -107,6 +111,8 @@ const props = defineProps({
   compact: { type: Boolean, default: false },
 })
 
+const emit = defineEmits(['open-change'])
+
 const versions = computed(() => props.getShotVersions(props.shot))
 const latestVersion = computed(() => versions.value[versions.value.length - 1] || null)
 const versionsDescending = computed(() => [...versions.value].reverse())
@@ -119,7 +125,6 @@ const scrubUrl = computed(() => (
 ))
 const scrubbing = ref(false)
 const hoverActionLabel = computed(() => isModelVersion.value ? 'Review model' : isImageVersion.value ? 'View Image' : 'Play Video')
-const switcherId = computed(() => `shot-version-switcher:${props.shot?.id || props.shot?.shot_id || props.shot?.shot_code || ''}`)
 const currentVersionLabel = computed(() => {
   const total = versions.value.length
   if (!latestVersion.value) return `V${total || 1}`
@@ -128,20 +133,26 @@ const currentVersionLabel = computed(() => {
 
 const isOpen = ref(false)
 
-function toggleOpen() {
-  const nextOpen = !isOpen.value
-  if (nextOpen) announceSwitcherOpen()
+function setOpen(nextOpen) {
+  if (isOpen.value === nextOpen) return
+  if (nextOpen) {
+    if (closeActiveVersionSwitcher && closeActiveVersionSwitcher !== closeSwitcher) {
+      closeActiveVersionSwitcher()
+    }
+    closeActiveVersionSwitcher = closeSwitcher
+  } else if (closeActiveVersionSwitcher === closeSwitcher) {
+    closeActiveVersionSwitcher = null
+  }
   isOpen.value = nextOpen
+  emit('open-change', nextOpen)
+}
+
+function toggleOpen() {
+  setOpen(!isOpen.value)
 }
 
 function closeSwitcher() {
-  isOpen.value = false
-}
-
-function announceSwitcherOpen() {
-  document.dispatchEvent(new CustomEvent('vueio:shot-version-switcher-open', {
-    detail: { id: switcherId.value },
-  }))
+  setOpen(false)
 }
 
 function handleSelectVersion(version) {
@@ -176,16 +187,10 @@ async function handleDeleteVersion(version) {
   await props.deleteShotVersion(props.shot, version)
 }
 
-function onOtherSwitcherOpen(event) {
-  if (event?.detail?.id === switcherId.value) return
-  closeSwitcher()
-}
-
-onMounted(() => {
-  document.addEventListener('vueio:shot-version-switcher-open', onOtherSwitcherOpen)
-})
 onUnmounted(() => {
-  document.removeEventListener('vueio:shot-version-switcher-open', onOtherSwitcherOpen)
+  if (closeActiveVersionSwitcher === closeSwitcher) {
+    closeActiveVersionSwitcher = null
+  }
 })
 </script>
 

@@ -91,6 +91,7 @@ export function useAnnotationDrawing({
 
   function startPointerDrawing(event) {
     if (!isDrawingMode.value || !drawingContext || event?.isPrimary === false || isDrawing.value) return false
+    if (event?.pointerType === 'mouse' && event.button !== 0) return false
     const point = getCanvasPoint(event)
     if (!point) return false
 

@@ -6,11 +6,12 @@
     :class="[
       `status-${shot.status}`,
       {
-        'drag-over': dragOverIndex === index,
+        'drag-over': isDragOver,
         'is-reorderable': canReorderShots,
         'has-assignee': showShotAssignees,
         'has-utility': hasUtility,
         'has-open-picker': hasOpenPicker,
+        'has-open-version-switcher': versionSwitcherOpen,
         'is-selected': isSelected,
         'selection-enabled': selectionEnabled,
         'is-mobile-card': isMobileCard,
@@ -82,14 +83,14 @@
         :can-add-versions="canAddVersions"
         :can-delete-versions="canDeleteShots"
         :can-download-versions="showShotDownloads"
-        :can-compare-versions="canCompareShotVersions(shot)"
+        :can-compare-versions="canCompareVersions"
         :compare-versions="startTrackerVersionCompare"
         :publication-controls-enabled="publicationControlsEnabled"
         :update-version-publication="updateTrackerVersionPublication"
         :share-mode="shareMode"
         :is-mobile="isMobile"
         :delete-shot-version="deleteShotVersion"
-        :download-version="version => downloadShotVersion(shot, version)"
+        :download-version="handleDownloadVersion"
         :copy-version-path="canCopyFilePaths ? copyVersionPath : null"
         :prefetch-version-path="prefetchVersionPath"
         :get-shot-versions="getShotVersions"
@@ -103,6 +104,7 @@
         :fetch-batch-media-info="fetchBatchMediaInfo"
         :format-version-label="formatVersionLabel"
         :format-version-date-short="formatVersionDateShort"
+        @open-change="versionSwitcherOpen = $event"
       />
     </div>
 
@@ -111,7 +113,7 @@
         <div class="trc-ident">
           <TrackerRowMeta
             :shot="shot"
-            :formatted-updated="formatShotLatestAdded(shot)"
+            :formatted-updated="formattedUpdated"
             :can-edit-shot-name="canEditShotName"
             :share-mode="shareMode"
             :save-shot="commitShotName"
@@ -176,7 +178,7 @@
           v-if="showBriefPreview !== false"
           class="trc-brief"
           type="button"
-          :class="{ 'is-empty': isBriefPreviewEmpty(shot) }"
+          :class="{ 'is-empty': briefPreviewEmpty }"
           :aria-label="`Open brief for ${shot.shot_id || 'shot'}`"
           @click.stop="openBriefVideo(shot)"
         >
@@ -199,7 +201,7 @@
         <button
           class="trc-note"
           type="button"
-          :class="{ 'is-empty': isLatestPreviewEmpty(shot) }"
+          :class="{ 'is-empty': latestPreviewEmpty }"
           :aria-label="`Open latest notes for ${shot.shot_id || 'shot'}`"
           @click.stop="openShotVideo(shot)"
         >
@@ -219,7 +221,7 @@
             </svg>
           </span>
         </button>
-        <TrackerShotExtras :shot="shot" :stacked="isMobileCard" />
+        <TrackerShotExtras v-if="showExtrasRow" :shot="shot" :stacked="isMobileCard" />
       </div>
     </div>
 
@@ -306,7 +308,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { buildVersionCommentBatchTarget } from '../../lib/commentTargets'
 import { getTrackerStatusColor, getTrackerStatusTextColor } from '../../lib/trackerCatalogs'
 import { useTrackerStore } from '../../ownership/tracker'
@@ -319,10 +321,7 @@ import TrackerTagSelect from './TrackerTagSelect.vue'
 
 const props = defineProps({
   canReorderShots: Boolean,
-  dragOverIndex: {
-    type: Number,
-    default: null,
-  },
+  isDragOver: Boolean,
   index: {
     type: Number,
     required: true,
@@ -384,6 +383,7 @@ const {
   getThumbnailUrl,
   getUploadsFor,
   getScrubPreviewUrl,
+  hasExtraUploads,
   isBriefPreviewEmpty,
   isLatestPreviewEmpty,
   isShotActionBusy,
@@ -414,11 +414,23 @@ const {
   updateTrackerVersionPublication,
 } = useTrackerStore()
 
+const versionSwitcherOpen = ref(false)
 const showUtilityDownload = computed(() => (
   showShotDownloads.value && !!getLatestShotFile(props.shot)
 ))
 
 const latestVersion = computed(() => props.shot?.versions?.at(-1) || null)
+const formattedUpdated = computed(() => formatShotLatestAdded(props.shot))
+const canCompareVersions = computed(() => canCompareShotVersions(props.shot))
+const showExtrasRow = computed(() => Boolean(
+  props.shot?.extras?.length
+  || latestVersion.value?.extras?.length
+  || hasExtraUploads?.value,
+))
+
+function handleDownloadVersion(version) {
+  downloadShotVersion(props.shot, version)
+}
 
 const showUtilityCopyPath = computed(() => (
   canCopyFilePaths.value && latestVersion.value?.exists === true
@@ -526,18 +538,20 @@ const isGridCard = computed(() => props.presentation === 'grid')
 
 const LOADING_LABEL = 'Loading comments...'
 
+const briefPreviewEmpty = computed(() => isBriefPreviewEmpty(props.shot))
 const briefText = computed(() => {
   const raw = getBriefPreviewText(props.shot)
-  if (isBriefPreviewEmpty(props.shot)) {
+  if (briefPreviewEmpty.value) {
     if (raw === LOADING_LABEL) return raw
     return 'No brief written yet. Leave a comment on V1 to start one.'
   }
   return raw
 })
 
+const latestPreviewEmpty = computed(() => isLatestPreviewEmpty(props.shot))
 const latestNoteText = computed(() => {
   const raw = getLatestPreviewText(props.shot)
-  if (isLatestPreviewEmpty(props.shot)) {
+  if (latestPreviewEmpty.value) {
     if (raw === LOADING_LABEL) return raw
     return 'No new notes yet'
   }
@@ -800,7 +814,7 @@ const latestCommentCount = computed(() => {
   z-index: calc(var(--v-z-dropdown) + 12);
 }
 
-.tracker-row-card:has(.media-version-switcher.is-open) {
+.tracker-row-card.has-open-version-switcher {
   z-index: calc(var(--v-z-dropdown) + 8);
 }
 
@@ -970,7 +984,7 @@ const latestCommentCount = computed(() => {
   border-color: var(--tracker-row-preview-border, var(--tracker-row-status-border-hover));
 }
 
-.tracker-row-card:has(.media-version-switcher.is-open) .tracker-row-card__preview {
+.tracker-row-card.has-open-version-switcher .tracker-row-card__preview {
   z-index: calc(var(--v-z-dropdown) + 9);
 }
 

@@ -1,5 +1,5 @@
 <template>
-  <div class="shot-tracker" :class="{ 'is-scrolled': toolbarPinned }">
+  <div class="shot-tracker" :class="{ 'is-scrolled': toolbarPinned, 'has-bulk-bar': hasBulkBar }">
     <TrackerDeliveryMode
       v-if="showDeliveryIntro"
       :project="currentProject"
@@ -190,14 +190,15 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { VModal } from '../primitives'
 import ShotExtrasAddModal from './ShotExtrasAddModal.vue'
 import TrackerDetailsPanel from './TrackerDetailsPanel.vue'
-import TrackerDeliveryMode from './TrackerDeliveryMode.vue'
 import TrackerDownloadAllModal from './TrackerDownloadAllModal.vue'
 import TrackerToolbar from './TrackerToolbar.vue'
 import TrackerTableView from './TrackerTableView.vue'
+
+const TrackerDeliveryMode = defineAsyncComponent(() => import('./TrackerDeliveryMode.vue'))
 import { droppedExtraFiles } from '../../composables/useTrackerExtrasController'
 import { hasProjectItemDrag, readProjectItemDrag } from '../../lib/projectItemDrag'
 import { useFileBrowserStore } from '../../ownership/fileBrowser'
@@ -315,6 +316,7 @@ let projectDragDepth = 0
 const toolbarSentinelRef = ref(null)
 const toolbarPinned = ref(false)
 let toolbarScroller = null
+let toolbarObserver = null
 let trackerViewHeartbeatTimer = null
 
 const TRACKER_VIEW_HEARTBEAT_MS = 45_000
@@ -360,6 +362,8 @@ function syncToolbarPinned() {
 }
 
 function detachToolbarScroll() {
+  toolbarObserver?.disconnect()
+  toolbarObserver = null
   toolbarScroller?.removeEventListener('scroll', syncToolbarPinned)
   toolbarScroller = null
 }
@@ -373,8 +377,22 @@ watch(
       return
     }
     toolbarScroller = findScrollParent(sentinel)
-    toolbarScroller?.addEventListener('scroll', syncToolbarPinned, { passive: true })
-    syncToolbarPinned()
+    if (toolbarScroller && typeof IntersectionObserver !== 'undefined') {
+      toolbarObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[entries.length - 1]
+          if (!entry) return
+          if (entry.rootBounds && entry.rootBounds.height <= 0) return
+          const rootTop = entry.rootBounds?.top ?? 0
+          toolbarPinned.value = !entry.isIntersecting && entry.boundingClientRect.top <= rootTop
+        },
+        { root: toolbarScroller, threshold: 0 },
+      )
+      toolbarObserver.observe(sentinel)
+    } else if (toolbarScroller) {
+      toolbarScroller.addEventListener('scroll', syncToolbarPinned, { passive: true })
+      syncToolbarPinned()
+    }
   },
   { flush: 'post', immediate: true },
 )
@@ -392,6 +410,9 @@ onBeforeUnmount(() => {
   resetProjectDrag()
 })
 
+const hasBulkBar = computed(() => Boolean(
+  selectionEnabled.value && (selectedShotCount.value > 0 || selectedArchivedShotCount.value > 0),
+))
 const showDesktopDetails = computed(() => showTrackerDetails.value && canViewTrackerDetails.value !== false && !isMobile.value)
 const effectiveTrackerDisplayMode = computed(() => (isMobile.value ? 'list' : trackerDisplayMode.value))
 const projectShotImportBlockedReason = computed(() => {

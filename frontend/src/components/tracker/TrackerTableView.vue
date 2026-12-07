@@ -21,7 +21,7 @@
         class="tracker-row-list"
         :class="{
           'is-grid-view': trackerDisplayMode === 'grid',
-          'uses-native-virtualization': virtualizeActiveRows,
+          'is-virtualized': activeVirtualized,
         }"
       >
         <div
@@ -44,112 +44,90 @@
           </button>
         </div>
 
-        <template
-          v-for="group in activeShotGroups"
-          :key="group.key"
-        >
-          <div
-            v-if="showActiveGroups"
-            class="tracker-shot-group-heading v-section-label v-section-label--ruled"
-          >
-            <svg v-if="group.icon" class="icon tracker-shot-group-icon"><use :href="group.icon" /></svg>
-            <span v-else class="tracker-shot-group-dot" :style="{ backgroundColor: group.color }"></span>
-            <span class="tracker-shot-group-name">{{ group.label }}</span>
-            <span class="tracker-shot-group-count v-section-count">{{ group.items.length }}</span>
-            <span v-if="canReorderTagGroup(group)" class="tracker-shot-group-actions">
-              <button
-                class="tracker-tag-reorder-btn"
-                type="button"
-                :disabled="!canMoveTagGroup(group, -1)"
-                :aria-label="`Move ${group.label} tag up`"
-                title="Move tag up"
-                @click.stop="moveTagGroup(group, -1)"
-              >
-                <svg class="icon"><use href="#icon-chevron-up" /></svg>
-              </button>
-              <button
-                class="tracker-tag-reorder-btn"
-                type="button"
-                :disabled="!canMoveTagGroup(group, 1)"
-                :aria-label="`Move ${group.label} tag down`"
-                title="Move tag down"
-                @click.stop="moveTagGroup(group, 1)"
-              >
-                <svg class="icon"><use href="#icon-chevron-down" /></svg>
-              </button>
-            </span>
-          </div>
-
-          <TrackerRowCard
-            v-for="item in group.items"
-            :key="item.shot._originalId || item.shot.shot_id"
-            :can-reorder-shots="canReorderShots"
-            :drag-over-index="dragOverIndex"
-            :index="item.index"
-            :presentation="trackerDisplayMode === 'grid' ? 'grid' : 'list'"
-            :selection-enabled="selectionEnabled"
-            :selected="isShotSelected(item.shot)"
-            :status-picker-open="showStatusPicker === item.shot.shot_id"
-            :category-picker-open="showCategoryPicker === item.shot.shot_id"
-            :assignee-picker-open="showAssigneePicker === item.shot.shot_id"
-            :picker-flip-up="dropdownFlipUp"
-            :toggle-shot-selected="toggleActiveShotSelected || toggleShotSelected"
-            :shot="item.shot"
-            :drop="cardDrop?.shotRef === getShotRef(item.shot) ? cardDrop : null"
-          />
-        </template>
-      </div>
-
-      <section v-if="hasArchivedShots" class="tracker-archive-shelf" :class="{ 'is-open': archivedExpanded }">
-        <button
-          class="tracker-archive-toggle"
-          type="button"
-          :aria-expanded="archivedExpanded ? 'true' : 'false'"
-          @click="archivedExpanded = !archivedExpanded"
-        >
-          <span class="tracker-archive-toggle__lead">
-            <svg class="icon"><use href="#icon-inbox" /></svg>
-            <span>Archived</span>
-          </span>
-          <span class="tracker-archive-toggle__count">{{ archivedShots.length }}</span>
-          <svg class="icon tracker-archive-toggle__chevron"><use href="#icon-chevron-down" /></svg>
-        </button>
-
         <div
-          v-if="archivedExpanded"
-          class="tracker-archive-list"
-          :class="{
-            'is-grid-view': trackerDisplayMode === 'grid',
-            'uses-native-virtualization': virtualizeArchivedRows,
-          }"
+          v-if="activeVirtualized"
+          ref="activeGroupsContainerRef"
+          class="tracker-virtual-groups"
         >
           <div
-            v-if="archivedSelectionEnabled"
-            class="tracker-list-selectall tracker-list-selectall-archive"
+            v-for="vGroup in activeVirtualGroups"
+            :key="vGroup.group.key"
+            class="tracker-shot-group"
           >
-            <button
-              class="tracker-header-select-btn"
-              type="button"
-              :aria-pressed="allArchivedSelected ? 'true' : 'false'"
-              :aria-label="allArchivedSelected ? 'Deselect archived shots' : 'Select archived shots'"
-              @click="toggleSelectAllArchived"
+            <div
+              v-if="showActiveGroups"
+              :ref="el => bindActiveHeading(vGroup.group.key, vGroup.groupIndex, el)"
+              class="tracker-shot-group-heading v-section-label v-section-label--ruled"
+              :class="{ 'has-actions': canReorderTagGroup(vGroup.group) }"
             >
-              <span class="tracker-header-select-box v-checkbox-box" aria-hidden="true">
-                <svg v-if="allArchivedSelected" class="icon"><use href="#icon-check" /></svg>
+              <svg v-if="vGroup.group.icon" class="icon tracker-shot-group-icon"><use :href="vGroup.group.icon" /></svg>
+              <span v-else class="tracker-shot-group-dot" :style="{ backgroundColor: vGroup.group.color }"></span>
+              <span class="tracker-shot-group-name">{{ vGroup.group.label }}</span>
+              <span class="tracker-shot-group-count v-section-count">{{ vGroup.group.items.length }}</span>
+              <span v-if="canReorderTagGroup(vGroup.group)" class="tracker-shot-group-actions">
+                <button
+                  class="tracker-tag-reorder-btn"
+                  type="button"
+                  :disabled="!canMoveTagGroup(vGroup.group, -1)"
+                  :aria-label="`Move ${vGroup.group.label} tag up`"
+                  title="Move tag up"
+                  @click.stop="moveTagGroup(vGroup.group, -1)"
+                >
+                  <svg class="icon"><use href="#icon-chevron-up" /></svg>
+                </button>
+                <button
+                  class="tracker-tag-reorder-btn"
+                  type="button"
+                  :disabled="!canMoveTagGroup(vGroup.group, 1)"
+                  :aria-label="`Move ${vGroup.group.label} tag down`"
+                  title="Move tag down"
+                  @click.stop="moveTagGroup(vGroup.group, 1)"
+                >
+                  <svg class="icon"><use href="#icon-chevron-down" /></svg>
+                </button>
               </span>
-              <span class="tracker-list-selectall-label">
-                {{ allArchivedSelected ? 'Deselect archived' : 'Select archived' }}
-              </span>
-            </button>
-          </div>
+            </div>
 
+            <div
+              class="tracker-virtual-rows"
+              :class="{ 'is-grid-view': trackerDisplayMode === 'grid' && !isMobile }"
+              :style="[
+                vGroup.bodyStyle,
+                trackerDisplayMode === 'grid' && !isMobile ? { '--tracker-grid-cols': activeGridColumns } : null,
+              ]"
+            >
+              <TrackerRowCard
+                v-for="entry in vGroup.renderedEntries"
+                :key="getActiveItemKey(entry.item)"
+                :ref="el => bindActiveCard(entry.item, el)"
+                :class="{ 'is-virtual-pinned-offscreen': entry.pinnedOffscreen }"
+                :can-reorder-shots="canReorderShots"
+                :is-drag-over="dragOverIndex === entry.item.index"
+                :index="entry.item.index"
+                :presentation="trackerDisplayMode === 'grid' ? 'grid' : 'list'"
+                :selection-enabled="selectionEnabled"
+                :selected="isShotSelected(entry.item.shot)"
+                :status-picker-open="showStatusPicker === entry.item.shot.shot_id"
+                :category-picker-open="showCategoryPicker === entry.item.shot.shot_id"
+                :assignee-picker-open="showAssigneePicker === entry.item.shot.shot_id"
+                :picker-flip-up="isRowPickerFlipUp(entry.item.shot.shot_id)"
+                :toggle-shot-selected="toggleActiveShotSelected || toggleShotSelected"
+                :shot="entry.item.shot"
+                :drop="cardDrop?.shotRef === getShotRef(entry.item.shot) ? cardDrop : null"
+              />
+            </div>
+          </div>
+        </div>
+
+        <template v-else>
           <template
-            v-for="group in archivedShotGroups"
+            v-for="group in activeShotGroups"
             :key="group.key"
           >
             <div
-              v-if="showArchivedGroups"
+              v-if="showActiveGroups"
               class="tracker-shot-group-heading v-section-label v-section-label--ruled"
+              :class="{ 'has-actions': canReorderTagGroup(group) }"
             >
               <svg v-if="group.icon" class="icon tracker-shot-group-icon"><use :href="group.icon" /></svg>
               <span v-else class="tracker-shot-group-dot" :style="{ backgroundColor: group.color }"></span>
@@ -181,21 +159,198 @@
 
             <TrackerRowCard
               v-for="item in group.items"
-              :key="item.shot.id || item.shot._originalId || item.shot.shot_id"
-              :can-reorder-shots="false"
-              :drag-over-index="null"
+              :key="getActiveItemKey(item)"
+              :can-reorder-shots="canReorderShots"
+              :is-drag-over="dragOverIndex === item.index"
               :index="item.index"
               :presentation="trackerDisplayMode === 'grid' ? 'grid' : 'list'"
-              :selection-enabled="archivedSelectionEnabled"
+              :selection-enabled="selectionEnabled"
               :selected="isShotSelected(item.shot)"
               :status-picker-open="showStatusPicker === item.shot.shot_id"
               :category-picker-open="showCategoryPicker === item.shot.shot_id"
               :assignee-picker-open="showAssigneePicker === item.shot.shot_id"
-              :picker-flip-up="dropdownFlipUp"
-              :toggle-shot-selected="toggleArchivedShotSelected || toggleShotSelected"
+              :picker-flip-up="isRowPickerFlipUp(item.shot.shot_id)"
+              :toggle-shot-selected="toggleActiveShotSelected || toggleShotSelected"
               :shot="item.shot"
               :drop="cardDrop?.shotRef === getShotRef(item.shot) ? cardDrop : null"
             />
+          </template>
+        </template>
+      </div>
+
+      <section v-if="hasArchivedShots" class="tracker-archive-shelf" :class="{ 'is-open': archivedExpanded }">
+        <button
+          class="tracker-archive-toggle"
+          type="button"
+          :aria-expanded="archivedExpanded ? 'true' : 'false'"
+          @click="archivedExpanded = !archivedExpanded"
+        >
+          <span class="tracker-archive-toggle__lead">
+            <svg class="icon"><use href="#icon-inbox" /></svg>
+            <span>Archived</span>
+          </span>
+          <span class="tracker-archive-toggle__count">{{ archivedShots.length }}</span>
+          <svg class="icon tracker-archive-toggle__chevron"><use href="#icon-chevron-down" /></svg>
+        </button>
+
+        <div
+          v-if="archivedExpanded"
+          class="tracker-archive-list"
+          :class="{
+            'is-grid-view': trackerDisplayMode === 'grid',
+            'is-virtualized': archivedVirtualized,
+          }"
+        >
+          <div
+            v-if="archivedSelectionEnabled"
+            class="tracker-list-selectall tracker-list-selectall-archive"
+          >
+            <button
+              class="tracker-header-select-btn"
+              type="button"
+              :aria-pressed="allArchivedSelected ? 'true' : 'false'"
+              :aria-label="allArchivedSelected ? 'Deselect archived shots' : 'Select archived shots'"
+              @click="toggleSelectAllArchived"
+            >
+              <span class="tracker-header-select-box v-checkbox-box" aria-hidden="true">
+                <svg v-if="allArchivedSelected" class="icon"><use href="#icon-check" /></svg>
+              </span>
+              <span class="tracker-list-selectall-label">
+                {{ allArchivedSelected ? 'Deselect archived' : 'Select archived' }}
+              </span>
+            </button>
+          </div>
+
+          <div
+            v-if="archivedVirtualized"
+            ref="archivedGroupsContainerRef"
+            class="tracker-virtual-groups"
+          >
+            <div
+              v-for="vGroup in archivedVirtualGroups"
+              :key="vGroup.group.key"
+              class="tracker-shot-group"
+            >
+              <div
+                v-if="showArchivedGroups"
+                :ref="el => bindArchivedHeading(vGroup.group.key, vGroup.groupIndex, el)"
+                class="tracker-shot-group-heading v-section-label v-section-label--ruled"
+                :class="{ 'has-actions': canReorderTagGroup(vGroup.group) }"
+              >
+                <svg v-if="vGroup.group.icon" class="icon tracker-shot-group-icon"><use :href="vGroup.group.icon" /></svg>
+                <span v-else class="tracker-shot-group-dot" :style="{ backgroundColor: vGroup.group.color }"></span>
+                <span class="tracker-shot-group-name">{{ vGroup.group.label }}</span>
+                <span class="tracker-shot-group-count v-section-count">{{ vGroup.group.items.length }}</span>
+                <span v-if="canReorderTagGroup(vGroup.group)" class="tracker-shot-group-actions">
+                  <button
+                    class="tracker-tag-reorder-btn"
+                    type="button"
+                    :disabled="!canMoveTagGroup(vGroup.group, -1)"
+                    :aria-label="`Move ${vGroup.group.label} tag up`"
+                    title="Move tag up"
+                    @click.stop="moveTagGroup(vGroup.group, -1)"
+                  >
+                    <svg class="icon"><use href="#icon-chevron-up" /></svg>
+                  </button>
+                  <button
+                    class="tracker-tag-reorder-btn"
+                    type="button"
+                    :disabled="!canMoveTagGroup(vGroup.group, 1)"
+                    :aria-label="`Move ${vGroup.group.label} tag down`"
+                    title="Move tag down"
+                    @click.stop="moveTagGroup(vGroup.group, 1)"
+                  >
+                    <svg class="icon"><use href="#icon-chevron-down" /></svg>
+                  </button>
+                </span>
+              </div>
+
+              <div
+                class="tracker-virtual-rows"
+                :class="{ 'is-grid-view': trackerDisplayMode === 'grid' && !isMobile }"
+                :style="[
+                  vGroup.bodyStyle,
+                  trackerDisplayMode === 'grid' && !isMobile ? { '--tracker-grid-cols': archivedGridColumns } : null,
+                ]"
+              >
+                <TrackerRowCard
+                  v-for="entry in vGroup.renderedEntries"
+                  :key="getArchivedItemKey(entry.item)"
+                  :ref="el => bindArchivedCard(entry.item, el)"
+                  :can-reorder-shots="false"
+                  :is-drag-over="false"
+                  :index="entry.item.index"
+                  :presentation="trackerDisplayMode === 'grid' ? 'grid' : 'list'"
+                  :selection-enabled="archivedSelectionEnabled"
+                  :selected="isShotSelected(entry.item.shot)"
+                  :status-picker-open="showStatusPicker === entry.item.shot.shot_id"
+                  :category-picker-open="showCategoryPicker === entry.item.shot.shot_id"
+                  :assignee-picker-open="showAssigneePicker === entry.item.shot.shot_id"
+                  :picker-flip-up="isRowPickerFlipUp(entry.item.shot.shot_id)"
+                  :toggle-shot-selected="toggleArchivedShotSelected || toggleShotSelected"
+                  :shot="entry.item.shot"
+                  :drop="cardDrop?.shotRef === getShotRef(entry.item.shot) ? cardDrop : null"
+                />
+              </div>
+            </div>
+          </div>
+
+          <template v-else>
+            <template
+              v-for="group in archivedShotGroups"
+              :key="group.key"
+            >
+              <div
+                v-if="showArchivedGroups"
+                class="tracker-shot-group-heading v-section-label v-section-label--ruled"
+                :class="{ 'has-actions': canReorderTagGroup(group) }"
+              >
+                <svg v-if="group.icon" class="icon tracker-shot-group-icon"><use :href="group.icon" /></svg>
+                <span v-else class="tracker-shot-group-dot" :style="{ backgroundColor: group.color }"></span>
+                <span class="tracker-shot-group-name">{{ group.label }}</span>
+                <span class="tracker-shot-group-count v-section-count">{{ group.items.length }}</span>
+                <span v-if="canReorderTagGroup(group)" class="tracker-shot-group-actions">
+                  <button
+                    class="tracker-tag-reorder-btn"
+                    type="button"
+                    :disabled="!canMoveTagGroup(group, -1)"
+                    :aria-label="`Move ${group.label} tag up`"
+                    title="Move tag up"
+                    @click.stop="moveTagGroup(group, -1)"
+                  >
+                    <svg class="icon"><use href="#icon-chevron-up" /></svg>
+                  </button>
+                  <button
+                    class="tracker-tag-reorder-btn"
+                    type="button"
+                    :disabled="!canMoveTagGroup(group, 1)"
+                    :aria-label="`Move ${group.label} tag down`"
+                    title="Move tag down"
+                    @click.stop="moveTagGroup(group, 1)"
+                  >
+                    <svg class="icon"><use href="#icon-chevron-down" /></svg>
+                  </button>
+                </span>
+              </div>
+
+              <TrackerRowCard
+                v-for="item in group.items"
+                :key="getArchivedItemKey(item)"
+                :can-reorder-shots="false"
+                :is-drag-over="false"
+                :index="item.index"
+                :presentation="trackerDisplayMode === 'grid' ? 'grid' : 'list'"
+                :selection-enabled="archivedSelectionEnabled"
+                :selected="isShotSelected(item.shot)"
+                :status-picker-open="showStatusPicker === item.shot.shot_id"
+                :category-picker-open="showCategoryPicker === item.shot.shot_id"
+                :assignee-picker-open="showAssigneePicker === item.shot.shot_id"
+                :picker-flip-up="isRowPickerFlipUp(item.shot.shot_id)"
+                :toggle-shot-selected="toggleArchivedShotSelected || toggleShotSelected"
+                :shot="item.shot"
+                :drop="cardDrop?.shotRef === getShotRef(item.shot) ? cardDrop : null"
+              />
+            </template>
           </template>
         </div>
       </section>
@@ -204,7 +359,8 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useTrackerVirtualList } from '../../composables/useTrackerVirtualList'
 import { useTrackerStore } from '../../ownership/tracker'
 import TrackerRowCard from './TrackerRowCard.vue'
 
@@ -234,6 +390,7 @@ const {
   canReorderShots,
   clearTrackerFilters,
   currentTracker,
+  draggedShotIndex,
   dragOverIndex,
   dropdownFlipUp,
   formatStatus,
@@ -241,11 +398,15 @@ const {
   getShotAssigneeIds,
   getShotAssigneeLabel,
   hasTrackerFilters,
+  isMobile,
   moveTrackerTag,
+  registerShotScroller,
   selectionEnabled,
   shareMode,
   showAssigneePicker,
+  showBriefPreview,
   showCategoryPicker,
+  showShotAssignees,
   showStatusPicker,
   toggleActiveShotSelected,
   toggleArchivedShotSelected,
@@ -260,9 +421,9 @@ const {
 } = useTrackerStore()
 
 const archivedExpanded = ref(false)
+const activeGroupsContainerRef = ref(null)
+const archivedGroupsContainerRef = ref(null)
 const archivedShots = computed(() => archivedTrackerShots.value || [])
-const virtualizeActiveRows = computed(() => trackerShotsForDisplay.value.length > 50)
-const virtualizeArchivedRows = computed(() => archivedShots.value.length > 50)
 const hasArchivedShots = computed(() => archivedShots.value.length > 0)
 const hasAnyTrackerShots = computed(() => (currentTracker.value?.shots || []).length > 0)
 const archivedSelectionEnabled = computed(() => (
@@ -282,6 +443,106 @@ const activeShotGroups = computed(() => buildShotGroups(trackerShotsForDisplay.v
 const archivedShotGroups = computed(() => buildShotGroups(archivedShots.value))
 const showActiveGroups = computed(() => Boolean(trackerGroupKey.value && activeShotGroups.value.length))
 const showArchivedGroups = computed(() => Boolean(trackerGroupKey.value && archivedShotGroups.value.length))
+const displayModeRef = computed(() => props.trackerDisplayMode)
+const layoutSignature = computed(() => [
+  currentTracker.value?.id || '',
+  props.trackerDisplayMode,
+  isMobile.value ? 'm' : 'd',
+  showBriefPreview.value === false ? '0' : '1',
+  showShotAssignees.value ? '1' : '0',
+  selectionEnabled.value ? '1' : '0',
+].join('|'))
+
+function getActiveItemKey(item) {
+  return String(item.shot._originalId || item.shot.shot_id || item.shot.id || item.index)
+}
+
+function getArchivedItemKey(item) {
+  return String(item.shot.id || item.shot._originalId || item.shot.shot_id || item.index)
+}
+
+function shotHasExtras(shot) {
+  return Boolean(shot?.extras?.length || shot?.versions?.at(-1)?.extras?.length)
+}
+
+function isRowPickerFlipUp(shotId) {
+  return dropdownFlipUp.value && (
+    showStatusPicker.value === shotId
+    || showCategoryPicker.value === shotId
+    || showAssigneePicker.value === shotId
+  )
+}
+
+const {
+  isVirtualized: activeVirtualized,
+  gridColumns: activeGridColumns,
+  virtualGroups: activeVirtualGroups,
+  bindCardElement: bindActiveCard,
+  bindHeadingElement: bindActiveHeading,
+  scrollToItem: scrollToActiveItem,
+} = useTrackerVirtualList({
+  containerRef: activeGroupsContainerRef,
+  groups: activeShotGroups,
+  showGroups: showActiveGroups,
+  displayMode: displayModeRef,
+  isMobile,
+  getItemKey: getActiveItemKey,
+  hasShotExtras: shotHasExtras,
+  layoutSignature,
+  pinnedItemIndex: draggedShotIndex,
+})
+
+const {
+  isVirtualized: archivedVirtualized,
+  gridColumns: archivedGridColumns,
+  virtualGroups: archivedVirtualGroups,
+  bindCardElement: bindArchivedCard,
+  bindHeadingElement: bindArchivedHeading,
+  scrollToItem: scrollToArchivedItem,
+} = useTrackerVirtualList({
+  containerRef: archivedGroupsContainerRef,
+  groups: archivedShotGroups,
+  showGroups: showArchivedGroups,
+  displayMode: displayModeRef,
+  isMobile,
+  enabled: archivedExpanded,
+  getItemKey: getArchivedItemKey,
+  hasShotExtras: shotHasExtras,
+  layoutSignature,
+  isArchive: true,
+})
+
+let unregisterShotScroller = null
+
+onMounted(() => {
+  if (typeof registerShotScroller !== 'function') return
+  unregisterShotScroller = registerShotScroller(async (shot) => {
+    const targetId = String(shot?.id || '').trim()
+    const targetCode = String(shot?.shot_id || shot?.shot_code || '').trim()
+    const matches = (item) => {
+      const candidate = item?.shot
+      if (!candidate) return false
+      const dbId = String(candidate.id || '').trim()
+      const code = String(candidate.shot_id || candidate.shot_code || '').trim()
+      return (targetId && (dbId === targetId || code === targetId))
+        || (targetCode && code === targetCode)
+    }
+    if (shot?.archived_at) {
+      if (!archivedExpanded.value) {
+        archivedExpanded.value = true
+        await nextTick()
+      }
+      if (archivedVirtualized.value) return scrollToArchivedItem(matches)
+      return false
+    }
+    if (activeVirtualized.value) return scrollToActiveItem(matches)
+    return false
+  })
+})
+
+onBeforeUnmount(() => {
+  unregisterShotScroller?.()
+})
 
 function getShotRef(shot) {
   return String(shot?.id || shot?._originalId || shot?.shot_id || shot?.shot_code || '')
@@ -427,7 +688,7 @@ function buildShotGroups(shots) {
   padding: 14px var(--tracker-list-pad-x) 40px;
 }
 
-.shot-tracker:has(.tracker-bulk-bar) .tracker-list-region {
+.shot-tracker.has-bulk-bar .tracker-list-region {
   padding-bottom: 112px;
 }
 
@@ -439,10 +700,14 @@ function buildShotGroups(shots) {
   gap: 10px;
 }
 
-.tracker-row-list.is-grid-view {
+.tracker-row-list.is-grid-view:not(.is-virtualized) {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
   align-items: start;
+  gap: var(--v-space-5);
+}
+
+.tracker-row-list.is-grid-view.is-virtualized {
   gap: var(--v-space-5);
 }
 
@@ -450,23 +715,41 @@ function buildShotGroups(shots) {
   grid-column: 1 / -1;
 }
 
-/* Browser-native rendering containment keeps large trackers light without
-   changing their DOM order, scrollbar, grouping, selection, or drag targets. */
-.uses-native-virtualization > .tracker-row-card {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 184px;
+.tracker-row-list.is-virtualized,
+.tracker-archive-list.is-virtualized,
+.tracker-virtual-groups,
+.tracker-virtual-rows {
+  overflow-anchor: none;
 }
 
-.uses-native-virtualization.is-grid-view > .tracker-row-card {
-  contain-intrinsic-size: auto 520px;
+.tracker-virtual-groups,
+.tracker-shot-group {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
 }
 
-.uses-native-virtualization > .tracker-row-card.has-open-picker,
-.uses-native-virtualization > .tracker-row-card:focus-within,
-.uses-native-virtualization > .tracker-row-card:has(.media-version-switcher.is-open),
-.uses-native-virtualization > .tracker-row-card.is-version-drop-target,
-.uses-native-virtualization > .tracker-row-card.drag-over {
-  content-visibility: visible;
+.tracker-virtual-rows {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+
+.tracker-virtual-rows.is-grid-view {
+  display: grid;
+  grid-template-columns: repeat(var(--tracker-grid-cols, 1), minmax(0, 1fr));
+  align-items: start;
+  gap: inherit;
+}
+
+.tracker-row-card.is-virtual-pinned-offscreen {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 /* Same heading language as the Projects page groups: dot, plain label,
@@ -506,7 +789,8 @@ function buildShotGroups(shots) {
 
 .tracker-row-list > .tracker-shot-group-heading:first-child,
 .tracker-archive-list > .tracker-shot-group-heading:first-child,
-.tracker-list-selectall + .tracker-shot-group-heading {
+.tracker-list-selectall + .tracker-shot-group-heading,
+.tracker-virtual-groups > .tracker-shot-group:first-child > .tracker-shot-group-heading {
   margin-top: 2px;
 }
 
@@ -695,10 +979,14 @@ function buildShotGroups(shots) {
   padding: 10px 0 0;
 }
 
-.tracker-archive-list.is-grid-view {
+.tracker-archive-list.is-grid-view:not(.is-virtualized) {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
   align-items: start;
+  gap: 18px;
+}
+
+.tracker-archive-list.is-grid-view.is-virtualized {
   gap: 18px;
 }
 
@@ -800,7 +1088,7 @@ function buildShotGroups(shots) {
     padding: 8px var(--tracker-list-pad-x) var(--v-space-5);
   }
 
-  .shot-tracker:has(.tracker-bulk-bar) .tracker-list-region {
+  .shot-tracker.has-bulk-bar .tracker-list-region {
     padding-bottom: 280px;
   }
 
@@ -820,7 +1108,7 @@ function buildShotGroups(shots) {
     gap: 8px;
   }
 
-  .tracker-shot-group-heading:has(.tracker-shot-group-actions) {
+  .tracker-shot-group-heading.has-actions {
     min-height: 40px;
   }
 

@@ -817,42 +817,55 @@ export function useMediaComments(ctx) {
     const targets = getTrackerPreviewTargets(tracker)
     if (!targets.length) return
 
-    for (const target of targets) {
-      briefPreviewLoading[target.key] = true
-    }
-
     const requestId = ++briefPreviewRequestId
     const targetChunks = chunkCommentTargets(targets)
     briefPreviewAbortController?.abort()
     const controller = new AbortController()
     briefPreviewAbortController = controller
-    try {
-      const merged = {}
-      const responses = await Promise.all(
-        targetChunks.map(chunk => requestCommentPreviews(chunk, controller.signal)),
-      )
-      if (requestId !== briefPreviewRequestId) return
-      for (const items of responses) {
-        for (const item of items) {
-          if (!item?.key) continue
-          merged[item.key] = normalizeCommentPreview(item.preview)
+
+    const BATCH_CONCURRENCY = 2
+    let nextChunkIndex = 0
+    const runWorker = async () => {
+      while (nextChunkIndex < targetChunks.length) {
+        if (requestId !== briefPreviewRequestId || controller.signal.aborted) return
+        const chunk = targetChunks[nextChunkIndex++]
+        for (const target of chunk) {
+          briefPreviewLoading[target.key] = true
+        }
+        try {
+          const items = await requestCommentPreviews(chunk, controller.signal)
+          if (requestId !== briefPreviewRequestId) return
+          const byKey = new Map()
+          for (const item of items) {
+            if (item?.key) byKey.set(item.key, normalizeCommentPreview(item.preview))
+          }
+          for (const target of chunk) {
+            const nextValue = byKey.get(target.key) || EMPTY_BRIEF_PREVIEW
+            if (briefPreviewCache[target.key] !== nextValue) {
+              briefPreviewCache[target.key] = nextValue
+            }
+          }
+        } catch (error) {
+          if (isCanceledRequest(error, controller.signal)) return
+          console.error('Failed to load tracker brief previews')
+          for (const target of chunk) {
+            if (briefPreviewCache[target.key] !== EMPTY_BRIEF_PREVIEW) {
+              briefPreviewCache[target.key] = EMPTY_BRIEF_PREVIEW
+            }
+          }
+        } finally {
+          for (const target of chunk) {
+            delete briefPreviewLoading[target.key]
+          }
         }
       }
+    }
 
-      for (const target of targets) {
-        briefPreviewCache[target.key] = merged[target.key] || EMPTY_BRIEF_PREVIEW
-      }
-    } catch (error) {
-      if (isCanceledRequest(error, controller.signal)) return
-      console.error('Failed to load tracker brief previews')
-      for (const target of targets) {
-        briefPreviewCache[target.key] = EMPTY_BRIEF_PREVIEW
-      }
+    try {
+      const workerCount = Math.min(BATCH_CONCURRENCY, targetChunks.length)
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
     } finally {
       if (briefPreviewAbortController === controller) briefPreviewAbortController = null
-      for (const target of targets) {
-        delete briefPreviewLoading[target.key]
-      }
     }
   }
 

@@ -103,6 +103,7 @@
     </button>
 
     <VModal
+      v-if="isMobile && (open || mobileModalMounted)"
       :modelValue="isMobile && open"
       class="media-version-switcher-sheet-modal"
       size="lg"
@@ -157,7 +158,7 @@
 </template>
 
 <script setup>
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { mediaEntitiesMatch } from '../../lib/mediaEntity'
 import { VMenu, VModal, VModalHeader } from '../primitives'
 import MediaVersionSwitcherList from './MediaVersionSwitcherList.vue'
@@ -188,6 +189,11 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['toggle', 'close', 'select-version', 'add-version', 'download-version', 'delete-version', 'compare-versions'])
+
+const mobileModalMounted = ref(false)
+watch(() => props.isMobile && props.open, (active) => {
+  if (active) mobileModalMounted.value = true
+}, { immediate: true })
 
 const triggerPillClass = computed(() => (
   props.variant === 'overlay'

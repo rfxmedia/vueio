@@ -70,6 +70,32 @@
   </VMenu>
 </template>
 
+<script>
+const observedChipRows = new Map()
+let sharedChipResizeObserver = null
+
+function observeChipOverflow(element, callback) {
+  if (!element || typeof ResizeObserver === 'undefined') return () => {}
+  if (!sharedChipResizeObserver) {
+    sharedChipResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        observedChipRows.get(entry.target)?.()
+      }
+    })
+  }
+  observedChipRows.set(element, callback)
+  sharedChipResizeObserver.observe(element)
+  return () => {
+    sharedChipResizeObserver?.unobserve(element)
+    observedChipRows.delete(element)
+    if (observedChipRows.size === 0 && sharedChipResizeObserver) {
+      sharedChipResizeObserver.disconnect()
+      sharedChipResizeObserver = null
+    }
+  }
+}
+</script>
+
 <script setup>
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useTrackerStore } from '../../ownership/tracker'
@@ -121,18 +147,23 @@ function measureOverflow() {
   overflowing.value = Boolean(el && el.scrollWidth > el.clientWidth + 1)
 }
 
-let resizeObserver = null
+const overflowSignature = computed(() => {
+  const slotPart = slots.value.map(slot => `${slot.id}:${slot.file?.id || ''}:${slot.name || ''}:${slot.note || ''}`).join('|')
+  const uploadPart = newUploads.value.map(upload => `${upload.key}:${upload.name || ''}`).join('|')
+  return `${props.stacked ? 1 : 0}|${slotPart}|${uploadPart}`
+})
+
+let stopObservingChips = null
 watch(chipsRef, el => {
-  resizeObserver?.disconnect()
-  resizeObserver = null
-  if (el && typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(measureOverflow)
-    resizeObserver.observe(el)
-  }
+  stopObservingChips?.()
+  stopObservingChips = el ? observeChipOverflow(el, measureOverflow) : null
   measureOverflow()
 })
-watch([slots, newUploads], () => nextTick(measureOverflow), { deep: true })
-onBeforeUnmount(() => resizeObserver?.disconnect())
+watch(overflowSignature, () => nextTick(measureOverflow))
+onBeforeUnmount(() => {
+  stopObservingChips?.()
+  stopObservingChips = null
+})
 </script>
 
 <style scoped>

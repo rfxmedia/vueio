@@ -18,8 +18,8 @@
         <slot />
       </div>
     </Transition>
-    <Teleport v-if="teleport" :to="teleportTo">
-      <Transition name="v-menu-pop">
+    <Teleport v-if="teleport && teleportActive" :to="teleportTo">
+      <Transition name="v-menu-pop" appear @after-leave="teleportLeaving = false" @leave-cancelled="teleportLeaving = false">
         <div
           v-if="open"
           :id="panelId"
@@ -67,6 +67,16 @@ const panelRef = ref(null)
 menuId += 1
 const panelId = `v-menu-${menuId}`
 const floatingPosition = ref(null)
+const teleportLeaving = ref(false)
+const teleportActive = computed(() => props.open || teleportLeaving.value)
+
+watch(() => props.open, (isOpen, wasOpen) => {
+  if (isOpen) {
+    teleportLeaving.value = false
+  } else if (wasOpen && props.teleport) {
+    teleportLeaving.value = true
+  }
+}, { flush: 'sync' })
 const triggerProps = computed(() => ({
   'aria-haspopup': props.panelRole === 'menu' ? 'menu' : props.panelRole,
   'aria-expanded': props.open ? 'true' : 'false',

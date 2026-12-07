@@ -323,6 +323,7 @@ export function useTrackerExtrasController(ctx) {
     return versionExtraFiles(version).length > 0
   }
 
+  const hasExtraUploads = computed(() => Object.keys(extraUploads).length > 0)
   const trackerHasExtras = computed(() => (ctx.currentTracker.value?.shots || []).some(shot => versionHasExtras(latestVersion(shot))))
 
   return {
@@ -333,6 +334,7 @@ export function useTrackerExtrasController(ctx) {
     closeExtrasDialog,
     dropExtraFiles,
     extraUploads,
+    hasExtraUploads,
     extraBusy,
     canAddExtraFiles,
     canManageExtras,

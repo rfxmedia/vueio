@@ -41,7 +41,7 @@ function getThumbnailObserver() {
   if (thumbnailObserver || typeof IntersectionObserver === 'undefined') return thumbnailObserver
   thumbnailObserver = new IntersectionObserver((entries) => {
     entries.forEach((entry) => observedThumbnails.get(entry.target)?.(entry.isIntersecting))
-  }, { rootMargin: '200px' })
+  }, { rootMargin: '600px 0px' })
   return thumbnailObserver
 }
 

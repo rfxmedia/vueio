@@ -93,6 +93,27 @@
             </div>
           </dl>
         </section>
+        <section
+          v-if="isViewingVideo || isViewingImage"
+          class="tracker-shortcuts-section"
+          aria-labelledby="tracker-shortcuts-zoom"
+        >
+          <h3 id="tracker-shortcuts-zoom">Zoom</h3>
+          <dl class="tracker-shortcuts-list">
+            <div class="tracker-shortcuts-row">
+              <dt>Zoom in or out</dt>
+              <dd><kbd>+</kbd><kbd>−</kbd><span>or</span><kbd class="is-wide">Scroll</kbd></dd>
+            </div>
+            <div class="tracker-shortcuts-row">
+              <dt>Pan while zoomed</dt>
+              <dd><kbd class="is-wide">Drag</kbd></dd>
+            </div>
+            <div class="tracker-shortcuts-row">
+              <dt>Reset zoom</dt>
+              <dd><kbd>0</kbd><span>or</span><kbd>F</kbd></dd>
+            </div>
+          </dl>
+        </section>
       </div>
     </VMenu>
 
@@ -145,7 +166,7 @@ const {
 
 const viewer = useViewerStore()
 const { isMobile } = viewer.presentation
-const { isViewingVideo } = viewer.media.core
+const { isViewingImage, isViewingVideo } = viewer.media.core
 const shortcutGuideOpen = ref(false)
 
 watch(isMobile, (mobile) => {

@@ -604,12 +604,19 @@ export function useTrackerListController(ctx) {
     if (canAssignShots.value) return true
     return activeTrackerShots.value.some(shot => ctx.getShotAssigneeIds(shot).length || shot?.assignee?.display_name)
   })
-  const trackerStatusOptions = computed(() => ctx.statusOrder.map(status => ({
-    value: status,
-    label: ctx.formatStatus(status),
-    count: activeTrackerShots.value.filter(shot => (shot?.status || 'not_started') === status).length,
-    color: ctx.statusColorMap[status] || 'var(--v-text-muted)',
-  })))
+  const trackerStatusOptions = computed(() => {
+    const counts = new Map()
+    for (const shot of activeTrackerShots.value) {
+      const status = shot?.status || 'not_started'
+      counts.set(status, (counts.get(status) || 0) + 1)
+    }
+    return ctx.statusOrder.map(status => ({
+      value: status,
+      label: ctx.formatStatus(status),
+      count: counts.get(status) || 0,
+      color: ctx.statusColorMap[status] || 'var(--v-text-muted)',
+    }))
+  })
   const canBulkUpdateStatus = computed(() => !ctx.shareMode.value && ctx.canEditProject.value)
   const canBulkUpdateCategory = computed(() => !ctx.shareMode.value && ctx.canEditProject.value)
   const canBulkUpdateAssignee = computed(() => canAssignShots.value)
@@ -708,10 +715,9 @@ export function useTrackerListController(ctx) {
         counts.set(value, (counts.get(value) || 0) + 1)
       })
     })
-    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
     const result = [...options.values()]
       .filter(option => (counts.get(option.value) || 0) > 0 || active.has(option.value))
-      .sort((a, b) => collator.compare(a.label, b.label))
+      .sort((a, b) => shotIdCollator.compare(a.label, b.label))
       .map(option => ({ ...option, count: counts.get(option.value) || 0 }))
     if (unassigned > 0 || active.has(TRACKER_UNASSIGNED_FILTER)) {
       result.unshift({ value: TRACKER_UNASSIGNED_FILTER, label: 'Unassigned', count: unassigned, icon: '#icon-user' })
@@ -843,13 +849,28 @@ export function useTrackerListController(ctx) {
     closeContextMenu()
   })
 
+  let shotScroller = null
+  function registerShotScroller(handler) {
+    shotScroller = typeof handler === 'function' ? handler : null
+    return () => {
+      if (shotScroller === handler) shotScroller = null
+    }
+  }
+  async function scrollToShot(shot) {
+    if (!shotScroller || !shot) return false
+    return Boolean(await shotScroller(shot))
+  }
+
   return {
     trackerViewMode,
     trackerFilters,
     trackerSortKey,
     trackerSortDir,
     trackerGroupKey,
+    draggedShotIndex,
     dragOverIndex,
+    registerShotScroller,
+    scrollToShot,
     trackerSaving,
     hasPendingChanges,
     showCategoryPicker,

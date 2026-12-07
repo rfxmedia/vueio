@@ -10,7 +10,7 @@
       </div>
     </div>
 
-    <div v-else class="video-container" :ref="setVideoContainerElement" :style="imageFrameStyle" @click="handleVideoContainerClick">
+    <div v-else class="video-container" :ref="setVideoContainerElement" :style="imageFrameStyle" @click="handleContainerClick">
       <div v-if="mediaUnavailable" class="media-unavailable" role="status">
         <svg class="icon"><use href="#icon-file" /></svg>
         <h3>Version unavailable</h3>
@@ -51,23 +51,29 @@
         :on-comment-select="onPdfCommentSelect"
       />
       <div
-        v-else-if="isViewingImage"
-        ref="imageShellRef"
+        v-else
+        ref="mediaShellRef"
         class="viewer-image-shell"
-        :class="imageShellClass"
-        @wheel.stop="handleImageWheel"
-        @mousedown.stop="handleImagePointerDown"
-        @dblclick.stop="handleImageDoubleClick"
-        @gesturestart.prevent="handleImageGestureStart"
-        @gesturechange.prevent="handleImageGestureChange"
-        @gestureend.prevent="handleImageGestureEnd"
+        :class="mediaShellClass"
+        @wheel.stop="handleMediaWheel"
+        @mousedown.stop="handleMediaPointerDown"
+        @dblclick.stop="handleMediaDoubleClick"
+        @touchstart="handleMediaTouchStart"
+        @touchmove="handleMediaTouchMove"
+        @touchend="handleMediaTouchEnd"
+        @touchcancel="handleMediaTouchEnd"
+        @gesturestart.prevent="handleMediaGestureStart"
+        @gesturechange.prevent="handleMediaGestureChange"
+        @gestureend.prevent="handleMediaGestureEnd"
       >
         <div
-          :ref="setImageStageElement"
+          :ref="setMediaStageElement"
           class="viewer-image-stage"
-          :style="imageStageStyle"
+          :class="{ 'is-video-stage': !isViewingImage }"
+          :style="mediaStageStyle"
         >
           <img
+            v-if="isViewingImage"
             ref="imageElementRef"
             :src="mediaStreamUrl"
             :alt="currentMedia?.name || ''"
@@ -77,11 +83,31 @@
             @dragstart.prevent
             @load="handleImageLoad"
           />
+          <video
+            v-else
+            :ref="setVideoElement"
+            :muted="playerMuted"
+            :loop="nativeVideoLoop"
+            :poster="videoPosterUrl || undefined"
+            draggable="false"
+            @dragstart.prevent
+            @timeupdate="handleVideoTimeUpdate"
+            @loadedmetadata="handleVideoLoadedMetadata"
+            @loadeddata="scheduleColorPreviewFrame"
+            @canplay="handleVideoCanPlay"
+            @ended="handleVideoEnded"
+            @play="handleVideoPlay"
+            @pause="handleVideoPause"
+            @seeked="handleVideoSeeked"
+            playsinline
+            webkit-playsinline
+            preload="metadata"
+          ></video>
 
           <canvas
             ref="colorPreviewCanvasRef"
-            class="video-color-preview-canvas image-color-preview-canvas"
-            :class="{ 'is-visible': colorPreviewReady }"
+            class="video-color-preview-canvas"
+            :class="{ 'image-color-preview-canvas': isViewingImage, 'is-visible': colorPreviewReady }"
             aria-hidden="true"
             @webglcontextlost.prevent="handleColorPreviewContextLost"
           ></canvas>
@@ -102,50 +128,51 @@
             :class="{ visible: showAnnotationPreview }"
           ></canvas>
         </div>
+
+        <div
+          v-if="canUseMediaZoom"
+          class="viewer-zoom-controls"
+          :class="{ 'is-zoomed': isMediaZoomed }"
+          role="group"
+          aria-label="Zoom controls"
+          @click.stop
+          @mousedown.stop
+          @dblclick.stop
+          @touchstart.stop
+          @wheel.stop
+        >
+          <button
+            type="button"
+            class="viewer-zoom-btn"
+            aria-label="Zoom out"
+            title="Zoom out (-)"
+            :disabled="!isMediaZoomed"
+            @click="stepMediaZoom(-1)"
+          >
+            <span aria-hidden="true">−</span>
+          </button>
+          <button
+            type="button"
+            class="viewer-zoom-readout"
+            :aria-label="isMediaZoomed ? `Reset zoom (${zoomPercentLabel})` : 'Zoom at 100%'"
+            :title="isMediaZoomed ? 'Reset zoom (0 or F)' : 'Scroll or pinch to zoom'"
+            :disabled="!isMediaZoomed"
+            @click="resetMediaTransform({ animate: true })"
+          >
+            {{ zoomPercentLabel }}
+          </button>
+          <button
+            type="button"
+            class="viewer-zoom-btn"
+            aria-label="Zoom in"
+            title="Zoom in (+)"
+            :disabled="mediaScale >= MAX_MEDIA_SCALE - 0.001"
+            @click="stepMediaZoom(1)"
+          >
+            <span aria-hidden="true">+</span>
+          </button>
+        </div>
       </div>
-      <template v-else>
-        <video
-          :ref="setVideoElement"
-          :muted="playerMuted"
-          :loop="nativeVideoLoop"
-          :poster="videoPosterUrl || undefined"
-          @timeupdate="handleVideoTimeUpdate"
-          @loadedmetadata="handleVideoLoadedMetadata"
-          @loadeddata="scheduleColorPreviewFrame"
-          @canplay="handleVideoCanPlay"
-          @ended="handleVideoEnded"
-          @play="handleVideoPlay"
-          @pause="handleVideoPause"
-          @seeked="handleVideoSeeked"
-          playsinline
-          webkit-playsinline
-          preload="metadata"
-        ></video>
-
-        <canvas
-          ref="colorPreviewCanvasRef"
-          class="video-color-preview-canvas"
-          :class="{ 'is-visible': colorPreviewReady }"
-          aria-hidden="true"
-          @webglcontextlost.prevent="handleColorPreviewContextLost"
-        ></canvas>
-
-        <canvas
-          :ref="setAnnotationCanvasRef"
-          class="annotation-canvas"
-          :class="{ 'drawing-mode': isDrawingMode }"
-          @pointerdown="startPointerDrawing"
-          @pointermove="movePointerDrawing"
-          @pointerup="finishPointerDrawing"
-          @pointercancel="finishPointerDrawing"
-        ></canvas>
-
-        <canvas
-          :ref="setPreviewCanvasRef"
-          class="annotation-preview-canvas"
-          :class="{ visible: showAnnotationPreview }"
-        ></canvas>
-      </template>
     </div>
   </div>
 </template>
@@ -209,28 +236,40 @@ const props = defineProps({
   onColorPreviewUnavailable: { type: Function, default: null },
 })
 
-const imageShellRef = ref(null)
-const imageStageRef = ref(null)
+const MAX_MEDIA_SCALE = 8
+const ZOOM_STEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4, 6, MAX_MEDIA_SCALE]
+const DRAG_THRESHOLD_PX = 4
+
+const mediaShellRef = ref(null)
+const mediaStageRef = ref(null)
 const imageElementRef = ref(null)
 const videoElementRef = ref(null)
 const videoContainerElementRef = ref(null)
 const colorPreviewCanvasRef = ref(null)
 const colorPreviewReady = ref(false)
-const imageScale = ref(1)
-const imagePanX = ref(0)
-const imagePanY = ref(0)
-const isImageDragging = ref(false)
+const mediaScale = ref(1)
+const mediaPanX = ref(0)
+const mediaPanY = ref(0)
+const isMediaDragging = ref(false)
+const isZoomAnimating = ref(false)
 const imageAspect = ref(0)
 
+let isPointerTracking = false
+let dragMoved = false
 let dragStartX = 0
 let dragStartY = 0
 let dragOriginX = 0
 let dragOriginY = 0
 let gestureScaleOrigin = 1
+let isNativeGestureActive = false
 let dragBounds = null
 let pendingDragPoint = null
-let imageDragFrame = 0
-let imageResizeFrame = 0
+let mediaDragFrame = 0
+let mediaResizeFrame = 0
+let zoomAnimationTimer = 0
+let suppressClickUntil = 0
+let touchPinchState = null
+let touchPanState = null
 let colorPreviewRenderer = null
 let colorPreviewFrameHandle = 0
 let colorPreviewFallbackFrame = 0
@@ -256,7 +295,10 @@ function setVideoContainerElement(element) {
   colorPreviewResizeObserver?.disconnect()
   colorPreviewResizeObserver = null
   if (element && typeof ResizeObserver !== 'undefined') {
-    colorPreviewResizeObserver = new ResizeObserver(scheduleColorPreviewResize)
+    colorPreviewResizeObserver = new ResizeObserver(() => {
+      scheduleColorPreviewResize()
+      scheduleMediaPanClamp()
+    })
     colorPreviewResizeObserver.observe(element)
   }
 }
@@ -297,7 +339,7 @@ function getColorPreviewRenderSize() {
     ? containerWidth
     : containerHeight * sourceAspect
   const pixelRatio = Math.min(2, Math.max(1, Number(window.devicePixelRatio || 1)))
-  const requestedWidth = Math.min(sourceWidth, Math.round(displayWidth * pixelRatio))
+  const requestedWidth = Math.min(sourceWidth, Math.round(displayWidth * mediaScale.value * pixelRatio))
   const scale = Math.min(1, 2560 / requestedWidth)
   const width = Math.max(1, Math.round(requestedWidth * scale))
   return {
@@ -381,6 +423,7 @@ function handleVideoTimeUpdate(event) {
 
 function handleVideoLoadedMetadata(event) {
   props.onLoaded(event)
+  clampMediaPanToBounds()
   scheduleColorPreviewFrame()
 }
 
@@ -411,15 +454,22 @@ function handleVideoSeeked(event) {
   scheduleColorPreviewFrame()
 }
 
-const canUseImageDesktopNavigation = computed(() => (
-  props.enableImageDesktopNavigation &&
-  props.isViewingImage
+const canUseMediaZoom = computed(() => (
+  !props.mediaUnavailable &&
+  !(props.isViewingVideo && props.showStreamPreparingOverlay) &&
+  (props.isViewingImage || props.isViewingVideo)
 ))
 
-const imageShellClass = computed(() => ({
-  'is-interactive': canUseImageDesktopNavigation.value,
-  'is-zoomed': imageScale.value > 1.001,
-  'is-dragging': isImageDragging.value,
+const isMediaZoomed = computed(() => mediaScale.value > 1.001)
+const zoomPercentLabel = computed(() => `${Math.round(mediaScale.value * 100)}%`)
+
+const mediaShellClass = computed(() => ({
+  'is-interactive': canUseMediaZoom.value,
+  'is-image-viewer': props.isViewingImage,
+  'is-video-viewer': props.isViewingVideo,
+  'is-zoomed': isMediaZoomed.value,
+  'is-dragging': isMediaDragging.value,
+  'is-zoom-animating': isZoomAnimating.value,
   'is-drawing': props.isDrawingMode,
 }))
 
@@ -431,35 +481,77 @@ const imageFrameStyle = computed(() => (
     : null
 ))
 
-const imageStageStyle = computed(() => ({
-  transform: `translate3d(${imagePanX.value}px, ${imagePanY.value}px, 0) scale(${imageScale.value})`,
+const mediaStageStyle = computed(() => ({
+  transform: `translate3d(${mediaPanX.value}px, ${mediaPanY.value}px, 0) scale(${mediaScale.value})`,
 }))
 
-function setImageStageElement(el) {
-  imageStageRef.value = el
-  props.setImageStageRef(el)
+function setMediaStageElement(el) {
+  mediaStageRef.value = el
+  props.setImageStageRef(props.isViewingImage ? el : null)
 }
 
-function resetImageTransform() {
-  imageScale.value = 1
-  imagePanX.value = 0
-  imagePanY.value = 0
-  stopImageDrag()
+function triggerZoomAnimation() {
+  if (zoomAnimationTimer) window.clearTimeout(zoomAnimationTimer)
+  isZoomAnimating.value = true
+  zoomAnimationTimer = window.setTimeout(() => {
+    zoomAnimationTimer = 0
+    isZoomAnimating.value = false
+  }, 180)
 }
 
-function readImagePanBounds() {
-  const shell = imageShellRef.value
-  const stage = imageStageRef.value
+function clearZoomAnimation() {
+  if (zoomAnimationTimer) {
+    window.clearTimeout(zoomAnimationTimer)
+    zoomAnimationTimer = 0
+  }
+  if (isZoomAnimating.value) isZoomAnimating.value = false
+}
+
+function resetMediaTransform({ animate = false } = {}) {
+  if (animate && (mediaScale.value > 1.001 || mediaPanX.value !== 0 || mediaPanY.value !== 0)) {
+    triggerZoomAnimation()
+  } else {
+    clearZoomAnimation()
+  }
+  mediaScale.value = 1
+  mediaPanX.value = 0
+  mediaPanY.value = 0
+  stopMediaDrag()
+  touchPinchState = null
+  touchPanState = null
+}
+
+function readMediaPanBounds() {
+  const shell = mediaShellRef.value
+  const stage = mediaStageRef.value
   if (!shell || !stage) return null
+  const shellWidth = Number(shell.clientWidth || 0)
+  const shellHeight = Number(shell.clientHeight || 0)
+  if (!shellWidth || !shellHeight) return null
+
+  if (props.isViewingVideo) {
+    const video = videoElementRef.value
+    const videoWidth = Number(video?.videoWidth || 0)
+    const videoHeight = Number(video?.videoHeight || 0)
+    if (videoWidth > 0 && videoHeight > 0) {
+      const videoAspect = videoWidth / videoHeight
+      const shellAspect = shellWidth / shellHeight
+      const stageWidth = videoAspect >= shellAspect ? shellWidth : shellHeight * videoAspect
+      const stageHeight = videoAspect >= shellAspect ? shellWidth / videoAspect : shellHeight
+      return { shellWidth, shellHeight, stageWidth, stageHeight }
+    }
+    return { shellWidth, shellHeight, stageWidth: shellWidth, stageHeight: shellHeight }
+  }
+
   return {
-    shellWidth: Number(shell.clientWidth || 0),
-    shellHeight: Number(shell.clientHeight || 0),
+    shellWidth,
+    shellHeight,
     stageWidth: Number(stage.offsetWidth || 0),
     stageHeight: Number(stage.offsetHeight || 0),
   }
 }
 
-function clampImagePan(nextX, nextY, nextScale = imageScale.value, bounds = null) {
+function clampMediaPan(nextX, nextY, nextScale = mediaScale.value, bounds = null) {
   if (nextScale <= 1.001) return { x: 0, y: 0 }
 
   const {
@@ -467,7 +559,7 @@ function clampImagePan(nextX, nextY, nextScale = imageScale.value, bounds = null
     shellHeight = 0,
     stageWidth = 0,
     stageHeight = 0,
-  } = bounds || readImagePanBounds() || {}
+  } = bounds || readMediaPanBounds() || {}
   if (!shellWidth || !shellHeight || !stageWidth || !stageHeight) {
     return { x: nextX, y: nextY }
   }
@@ -481,14 +573,14 @@ function clampImagePan(nextX, nextY, nextScale = imageScale.value, bounds = null
   }
 }
 
-function applyImagePan(nextX, nextY, nextScale = imageScale.value, bounds = null) {
-  const clamped = clampImagePan(nextX, nextY, nextScale, bounds)
-  imagePanX.value = clamped.x
-  imagePanY.value = clamped.y
+function applyMediaPan(nextX, nextY, nextScale = mediaScale.value, bounds = null) {
+  const clamped = clampMediaPan(nextX, nextY, nextScale, bounds)
+  mediaPanX.value = clamped.x
+  mediaPanY.value = clamped.y
 }
 
-function getImageFocusPoint(clientX, clientY) {
-  const shell = imageShellRef.value
+function getMediaFocusPoint(clientX, clientY) {
+  const shell = mediaShellRef.value
   if (!shell) return null
   const rect = shell.getBoundingClientRect()
   return {
@@ -497,158 +589,359 @@ function getImageFocusPoint(clientX, clientY) {
   }
 }
 
-function setImageScaleAtPoint(nextScale, clientX, clientY) {
-  const clampedScale = clamp(nextScale, 1, 6)
-  const focusPoint = getImageFocusPoint(clientX, clientY)
+function setMediaScaleAtPoint(nextScale, clientX, clientY, { animate = false } = {}) {
+  if (animate) triggerZoomAnimation()
+  else clearZoomAnimation()
+
+  const clampedScale = clamp(nextScale, 1, MAX_MEDIA_SCALE)
+  const previousScale = mediaScale.value
+  const focusPoint = clientX != null && clientY != null
+    ? getMediaFocusPoint(clientX, clientY)
+    : { x: 0, y: 0 }
+
   if (!focusPoint) {
-    imageScale.value = clampedScale
-    applyImagePan(imagePanX.value, imagePanY.value, clampedScale)
+    mediaScale.value = clampedScale
+    applyMediaPan(mediaPanX.value, mediaPanY.value, clampedScale)
     return
   }
 
-  const previousScale = imageScale.value
-  const localX = (focusPoint.x - imagePanX.value) / previousScale
-  const localY = (focusPoint.y - imagePanY.value) / previousScale
+  const localX = (focusPoint.x - mediaPanX.value) / previousScale
+  const localY = (focusPoint.y - mediaPanY.value) / previousScale
   const nextPanX = focusPoint.x - (localX * clampedScale)
   const nextPanY = focusPoint.y - (localY * clampedScale)
 
-  imageScale.value = clampedScale
-  applyImagePan(nextPanX, nextPanY, clampedScale)
+  mediaScale.value = clampedScale
+  applyMediaPan(nextPanX, nextPanY, clampedScale)
+}
+
+function stepMediaZoom(direction) {
+  if (!canUseMediaZoom.value) return
+  const current = mediaScale.value
+  let target = current
+  if (direction > 0) {
+    target = ZOOM_STEPS.find(step => step > current + 0.02) ?? MAX_MEDIA_SCALE
+  } else {
+    for (let i = ZOOM_STEPS.length - 1; i >= 0; i -= 1) {
+      if (ZOOM_STEPS[i] < current - 0.02) {
+        target = ZOOM_STEPS[i]
+        break
+      }
+    }
+    if (target === current) target = 1
+  }
+  setMediaScaleAtPoint(target, null, null, { animate: true })
 }
 
 function isLikelyTrackpadPan(event) {
   return event.deltaMode === 0 && Math.abs(event.deltaX) < 48 && Math.abs(event.deltaY) < 48
 }
 
-function handleImageWheel(event) {
-  if (!canUseImageDesktopNavigation.value || props.isDrawingMode) return
+function handleMediaWheel(event) {
+  if (!canUseMediaZoom.value) return
 
   const modifierZoom = event.ctrlKey || event.metaKey
+  if (modifierZoom && isNativeGestureActive) {
+    event.preventDefault()
+    return
+  }
   const trackpadLike = isLikelyTrackpadPan(event)
 
   if (!modifierZoom && trackpadLike) {
-    if (imageScale.value <= 1.001) return
+    if (mediaScale.value <= 1.001) return
     event.preventDefault()
-    applyImagePan(imagePanX.value - event.deltaX, imagePanY.value - event.deltaY)
+    clearZoomAnimation()
+    applyMediaPan(mediaPanX.value - event.deltaX, mediaPanY.value - event.deltaY)
     return
   }
 
   event.preventDefault()
-  const primaryDelta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX
-  const zoomFactor = Math.exp(-primaryDelta * 0.002)
-  setImageScaleAtPoint(imageScale.value * zoomFactor, event.clientX, event.clientY)
+  const rawDelta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX
+  const normalizedDelta = event.deltaMode === 1 ? rawDelta * 24 : rawDelta
+  const sensitivity = modifierZoom ? 0.01 : 0.002
+  const zoomFactor = Math.exp(-normalizedDelta * sensitivity)
+  setMediaScaleAtPoint(mediaScale.value * zoomFactor, event.clientX, event.clientY)
 }
 
-function handleImageDoubleClick(event) {
-  if (!canUseImageDesktopNavigation.value || props.isDrawingMode) return
+function handleMediaDoubleClick(event) {
+  if (!canUseMediaZoom.value || props.isDrawingMode) return
   event.preventDefault()
-  if (imageScale.value > 1.001) {
-    resetImageTransform()
+  if (mediaScale.value > 1.001) {
+    resetMediaTransform({ animate: true })
     return
   }
-  setImageScaleAtPoint(2, event.clientX, event.clientY)
+  setMediaScaleAtPoint(2, event.clientX, event.clientY, { animate: true })
 }
 
-function handleImagePointerDown(event) {
-  if (!canUseImageDesktopNavigation.value || props.isDrawingMode) return
-  if (event.button !== 0 || imageScale.value <= 1.001) return
+function handleContainerClick(event) {
+  if (Date.now() < suppressClickUntil) {
+    suppressClickUntil = 0
+    return
+  }
+  props.handleVideoContainerClick(event)
+}
+
+function handleMediaPointerDown(event) {
+  if (!canUseMediaZoom.value) return
+  const isMiddleButton = event.button === 1
+  const isPrimaryButton = event.button === 0
+  if (!isMiddleButton && (!isPrimaryButton || props.isDrawingMode)) return
+  if (mediaScale.value <= 1.001) return
 
   event.preventDefault()
-  isImageDragging.value = true
+  isPointerTracking = true
+  dragMoved = isMiddleButton
+  if (isMiddleButton) {
+    clearZoomAnimation()
+    isMediaDragging.value = true
+  }
   dragStartX = event.clientX
   dragStartY = event.clientY
-  dragOriginX = imagePanX.value
-  dragOriginY = imagePanY.value
-  dragBounds = readImagePanBounds()
-  window.addEventListener('mousemove', handleWindowImageDrag)
-  window.addEventListener('mouseup', stopImageDrag)
+  dragOriginX = mediaPanX.value
+  dragOriginY = mediaPanY.value
+  dragBounds = readMediaPanBounds()
+  window.addEventListener('mousemove', handleWindowMediaDrag)
+  window.addEventListener('mouseup', stopMediaDrag)
+  window.addEventListener('blur', stopMediaDrag)
 }
 
-function handleWindowImageDrag(event) {
-  if (!isImageDragging.value) return
+function handleWindowMediaDrag(event) {
+  if (!isPointerTracking) return
+  const dx = event.clientX - dragStartX
+  const dy = event.clientY - dragStartY
+  if (!dragMoved) {
+    if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
+    dragMoved = true
+    clearZoomAnimation()
+    isMediaDragging.value = true
+  }
   event.preventDefault()
   pendingDragPoint = { x: event.clientX, y: event.clientY }
-  if (imageDragFrame) return
-  imageDragFrame = window.requestAnimationFrame(flushImageDrag)
+  if (mediaDragFrame) return
+  mediaDragFrame = window.requestAnimationFrame(flushMediaDrag)
 }
 
-function flushImageDrag() {
-  imageDragFrame = 0
+function flushMediaDrag() {
+  mediaDragFrame = 0
   if (!pendingDragPoint) return
   const point = pendingDragPoint
   pendingDragPoint = null
-  applyImagePan(
+  applyMediaPan(
     dragOriginX + (point.x - dragStartX),
     dragOriginY + (point.y - dragStartY),
-    imageScale.value,
+    mediaScale.value,
     dragBounds,
   )
 }
 
-function stopImageDrag() {
-  if (imageDragFrame) {
-    window.cancelAnimationFrame(imageDragFrame)
-    imageDragFrame = 0
+function stopMediaDrag() {
+  if (mediaDragFrame) {
+    window.cancelAnimationFrame(mediaDragFrame)
+    mediaDragFrame = 0
   }
-  flushImageDrag()
+  flushMediaDrag()
+  if (dragMoved) {
+    suppressClickUntil = Date.now() + 250
+  }
+  isPointerTracking = false
+  dragMoved = false
   dragBounds = null
-  if (isImageDragging.value) {
-    isImageDragging.value = false
+  if (isMediaDragging.value) {
+    isMediaDragging.value = false
   }
-  window.removeEventListener('mousemove', handleWindowImageDrag)
-  window.removeEventListener('mouseup', stopImageDrag)
+  window.removeEventListener('mousemove', handleWindowMediaDrag)
+  window.removeEventListener('mouseup', stopMediaDrag)
+  window.removeEventListener('blur', stopMediaDrag)
 }
 
-function handleImageGestureStart(event) {
-  if (!canUseImageDesktopNavigation.value || props.isDrawingMode) return
-  event.preventDefault()
-  gestureScaleOrigin = imageScale.value
+function readTouchPair(touches) {
+  const first = touches[0]
+  const second = touches[1]
+  return {
+    distance: Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY),
+    midX: (first.clientX + second.clientX) / 2,
+    midY: (first.clientY + second.clientY) / 2,
+  }
 }
 
-function handleImageGestureChange(event) {
-  if (!canUseImageDesktopNavigation.value || props.isDrawingMode) return
+function handleMediaTouchStart(event) {
+  if (!canUseMediaZoom.value || props.isDrawingMode) return
+  if (event.touches.length === 2) {
+    event.preventDefault()
+    clearZoomAnimation()
+    const pair = readTouchPair(event.touches)
+    const focus = getMediaFocusPoint(pair.midX, pair.midY) || { x: 0, y: 0 }
+    touchPanState = null
+    touchPinchState = {
+      startDistance: Math.max(1, pair.distance),
+      startScale: mediaScale.value,
+      localX: (focus.x - mediaPanX.value) / mediaScale.value,
+      localY: (focus.y - mediaPanY.value) / mediaScale.value,
+      bounds: readMediaPanBounds(),
+    }
+    isMediaDragging.value = true
+    return
+  }
+  if (event.touches.length === 1 && mediaScale.value > 1.001) {
+    const touch = event.touches[0]
+    touchPinchState = null
+    touchPanState = {
+      startX: touch.clientX,
+      startY: touch.clientY,
+      originX: mediaPanX.value,
+      originY: mediaPanY.value,
+      bounds: readMediaPanBounds(),
+      moved: false,
+    }
+  }
+}
+
+function handleMediaTouchMove(event) {
+  if (!canUseMediaZoom.value || props.isDrawingMode) return
+  if (touchPinchState && event.touches.length === 2) {
+    event.preventDefault()
+    const pair = readTouchPair(event.touches)
+    const nextScale = clamp(
+      touchPinchState.startScale * (pair.distance / touchPinchState.startDistance),
+      1,
+      MAX_MEDIA_SCALE,
+    )
+    const focus = getMediaFocusPoint(pair.midX, pair.midY) || { x: 0, y: 0 }
+    mediaScale.value = nextScale
+    applyMediaPan(
+      focus.x - (touchPinchState.localX * nextScale),
+      focus.y - (touchPinchState.localY * nextScale),
+      nextScale,
+      touchPinchState.bounds,
+    )
+    return
+  }
+  if (touchPanState && event.touches.length === 1 && mediaScale.value > 1.001) {
+    const touch = event.touches[0]
+    const dx = touch.clientX - touchPanState.startX
+    const dy = touch.clientY - touchPanState.startY
+    if (!touchPanState.moved && Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
+      touchPanState.moved = true
+      clearZoomAnimation()
+      isMediaDragging.value = true
+    }
+    if (touchPanState.moved) {
+      event.preventDefault()
+      applyMediaPan(
+        touchPanState.originX + dx,
+        touchPanState.originY + dy,
+        mediaScale.value,
+        touchPanState.bounds,
+      )
+    }
+  }
+}
+
+function handleMediaTouchEnd(event) {
+  if (touchPinchState || touchPanState?.moved) {
+    suppressClickUntil = Date.now() + 300
+  }
+  if (event.touches.length < 2) {
+    touchPinchState = null
+  }
+  if (event.touches.length === 0) {
+    touchPanState = null
+    isMediaDragging.value = false
+  } else if (event.touches.length === 1 && mediaScale.value > 1.001) {
+    const touch = event.touches[0]
+    touchPanState = {
+      startX: touch.clientX,
+      startY: touch.clientY,
+      originX: mediaPanX.value,
+      originY: mediaPanY.value,
+      bounds: readMediaPanBounds(),
+      moved: false,
+    }
+    isMediaDragging.value = false
+  }
+}
+
+function handleMediaGestureStart(event) {
+  if (!canUseMediaZoom.value) return
   event.preventDefault()
-  const shell = imageShellRef.value
+  isNativeGestureActive = true
+  clearZoomAnimation()
+  gestureScaleOrigin = mediaScale.value
+}
+
+function handleMediaGestureChange(event) {
+  if (!canUseMediaZoom.value) return
+  event.preventDefault()
+  const shell = mediaShellRef.value
   if (!shell) return
   const rect = shell.getBoundingClientRect()
   const clientX = Number(event.clientX || rect.left + rect.width / 2)
   const clientY = Number(event.clientY || rect.top + rect.height / 2)
-  setImageScaleAtPoint(gestureScaleOrigin * Number(event.scale || 1), clientX, clientY)
+  setMediaScaleAtPoint(gestureScaleOrigin * Number(event.scale || 1), clientX, clientY)
 }
 
-function handleImageGestureEnd() {
-  gestureScaleOrigin = imageScale.value
+function handleMediaGestureEnd() {
+  isNativeGestureActive = false
+  gestureScaleOrigin = mediaScale.value
+}
+
+function isEditableKeyTarget(target) {
+  if (!(target instanceof Element)) return false
+  if (target.isContentEditable) return true
+  return Boolean(target.closest('input, textarea, select, [contenteditable], [role="dialog"], [role="menu"]'))
+}
+
+function handleWindowKeydown(event) {
+  if (!canUseMediaZoom.value) return
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
+  if (document.body?.classList?.contains('v-modal-open')) return
+  if (isEditableKeyTarget(event.target)) return
+
+  if (event.key === '+' || event.key === '=' || event.code === 'NumpadAdd') {
+    event.preventDefault()
+    stepMediaZoom(1)
+  } else if (event.key === '-' || event.key === '_' || event.code === 'NumpadSubtract') {
+    event.preventDefault()
+    stepMediaZoom(-1)
+  } else if (event.key === '0' || event.code === 'Numpad0' || event.key === 'f' || event.key === 'F') {
+    event.preventDefault()
+    resetMediaTransform({ animate: true })
+  }
 }
 
 function handleImageLoad(event) {
   const { naturalWidth, naturalHeight } = event.target
   imageAspect.value = naturalWidth && naturalHeight ? naturalWidth / naturalHeight : 0
-  resetImageTransform()
+  resetMediaTransform()
   props.onImageLoaded(event)
   scheduleColorPreviewFrame()
 }
 
-function clampImagePanToBounds() {
-  applyImagePan(imagePanX.value, imagePanY.value, imageScale.value)
+function clampMediaPanToBounds() {
+  applyMediaPan(mediaPanX.value, mediaPanY.value, mediaScale.value)
 }
 
-function scheduleImagePanClamp() {
-  if (imageResizeFrame) return
-  imageResizeFrame = window.requestAnimationFrame(() => {
-    imageResizeFrame = 0
-    dragBounds = isImageDragging.value ? readImagePanBounds() : null
-    clampImagePanToBounds()
+function scheduleMediaPanClamp() {
+  if (mediaResizeFrame) return
+  mediaResizeFrame = window.requestAnimationFrame(() => {
+    mediaResizeFrame = 0
+    dragBounds = isPointerTracking ? readMediaPanBounds() : null
+    clampMediaPanToBounds()
   })
 }
 
-watch(() => props.currentMedia?.path, () => {
+watch([() => props.currentMedia?.path, () => props.currentMedia?.version_id], () => {
   imageAspect.value = 0
-  resetImageTransform()
+  resetMediaTransform()
 })
 
-watch(() => props.isViewingImage, (isViewingImage) => {
-  if (!isViewingImage) {
-    resetImageTransform()
+watch(() => props.isViewingImage, (viewingImage) => {
+  props.setImageStageRef(viewingImage ? mediaStageRef.value : null)
+  resetMediaTransform()
+})
+
+watch(mediaScale, () => {
+  if (props.isViewingVideo && colorPreviewActive.value) {
+    scheduleColorPreviewResize()
   }
 })
 
@@ -670,19 +963,22 @@ watch([() => props.currentMedia?.path, () => props.mediaStreamUrl, colorPreviewC
 }, { flush: 'post' })
 
 onMounted(() => {
-  window.addEventListener('resize', scheduleImagePanClamp)
+  window.addEventListener('resize', scheduleMediaPanClamp)
   window.addEventListener('resize', scheduleColorPreviewResize)
+  window.addEventListener('keydown', handleWindowKeydown)
 })
 
 onUnmounted(() => {
-  stopImageDrag()
+  stopMediaDrag()
+  clearZoomAnimation()
   cancelColorPreviewFrame()
   destroyColorPreviewRenderer()
   colorPreviewResizeObserver?.disconnect()
   colorPreviewResizeObserver = null
-  if (imageResizeFrame) window.cancelAnimationFrame(imageResizeFrame)
-  window.removeEventListener('resize', scheduleImagePanClamp)
+  if (mediaResizeFrame) window.cancelAnimationFrame(mediaResizeFrame)
+  window.removeEventListener('resize', scheduleMediaPanClamp)
   window.removeEventListener('resize', scheduleColorPreviewResize)
+  window.removeEventListener('keydown', handleWindowKeydown)
 })
 </script>
 
@@ -736,6 +1032,7 @@ onUnmounted(() => {
 .viewer-image-shell {
   position: relative;
   flex: 1;
+  align-self: stretch;
   width: 100%;
   height: 100%;
   min-width: 0;
@@ -749,17 +1046,19 @@ onUnmounted(() => {
 
 .viewer-image-shell.is-interactive {
   user-select: none;
+  touch-action: pan-y;
 }
 
-.viewer-image-shell.is-interactive:not(.is-zoomed):not(.is-drawing) {
+.viewer-image-shell.is-interactive.is-image-viewer:not(.is-zoomed):not(.is-drawing) {
   cursor: zoom-in;
 }
 
 .viewer-image-shell.is-interactive.is-zoomed:not(.is-drawing) {
   cursor: grab;
+  touch-action: none;
 }
 
-.viewer-image-shell.is-interactive.is-dragging:not(.is-drawing) {
+.viewer-image-shell.is-interactive.is-dragging {
   cursor: grabbing;
 }
 
@@ -771,12 +1070,95 @@ onUnmounted(() => {
   max-width: 100%;
   max-height: 100%;
   transform-origin: center center;
-  transition: transform var(--v-duration-fast) var(--v-ease-emphasized);
   will-change: transform;
 }
 
-.viewer-image-shell.is-dragging .viewer-image-stage {
-  transition: none;
+.viewer-image-stage.is-video-stage {
+  width: 100%;
+  height: 100%;
+}
+
+.viewer-image-shell.is-zoom-animating:not(.is-dragging) .viewer-image-stage {
+  transition: transform var(--v-duration-fast) var(--v-ease-emphasized);
+}
+
+.viewer-zoom-controls {
+  position: absolute;
+  bottom: var(--v-space-3);
+  left: var(--v-space-3);
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--v-overlay-pill-border);
+  border-radius: var(--v-radius-md);
+  background: var(--v-overlay-pill-bg);
+  color: var(--v-overlay-pill-text);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--v-transition-fast);
+}
+
+.video-container:hover .viewer-zoom-controls,
+.viewer-zoom-controls:focus-within,
+.viewer-zoom-controls.is-zoomed {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .video-container:hover .viewer-zoom-controls:not(.is-zoomed) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.viewer-zoom-btn,
+.viewer-zoom-readout {
+  height: 26px;
+  border: 0;
+  border-radius: var(--v-radius-sm);
+  background: transparent;
+  color: var(--v-overlay-pill-text);
+  font-family: var(--v-font);
+  font-size: var(--v-text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--v-transition-fast), color var(--v-transition-fast), opacity var(--v-transition-fast);
+}
+
+.viewer-zoom-btn {
+  width: 26px;
+  padding: 0;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.viewer-zoom-readout {
+  min-width: 48px;
+  padding: 0 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.viewer-zoom-btn:hover:not(:disabled),
+.viewer-zoom-readout:hover:not(:disabled) {
+  background: color-mix(in srgb, white 14%, transparent);
+}
+
+.viewer-zoom-btn:focus-visible,
+.viewer-zoom-readout:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--v-accent);
+}
+
+.viewer-zoom-btn:disabled,
+.viewer-zoom-readout:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .viewer-pdf {

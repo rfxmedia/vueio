@@ -57,6 +57,10 @@ export function createActivityStore({
       return
     }
 
+    if (typeof tracker.scrollToShot === 'function') {
+      await tracker.scrollToShot(shot)
+    }
+
     requestFrame?.(() => {
       const selector = `[data-tracker-shot-id="${escapeSelectorValue(shot.id)}"], [data-tracker-shot-code="${escapeSelectorValue(shot.shot_id || shot.shot_code)}"]`
       const row = documentTarget?.querySelector?.(selector)

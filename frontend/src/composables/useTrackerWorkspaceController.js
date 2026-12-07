@@ -623,24 +623,34 @@ export function useTrackerWorkspaceController(ctx) {
     trackerCommentsController = controller
     const unlinkAbort = linkAbortSignal(options.signal, controller)
     try {
-      const responses = await Promise.all(chunkCommentTargets(targets).map(async (chunk) => {
-        const body = { targets: chunk }
-        const shareId = ctx.shareMode.value ? ctx.pendingShareId.value : null
-        if (!shareId && ctx.currentProject.value?.id) body.project_id = ctx.currentProject.value.id
-        const query = buildShareCredentialQuery(
-          shareId ? { share_id: shareId } : {},
-          shareId ? ctx.getShareCredential({ shareId }) : {},
-        )
-        const { data } = await api.post(`/api/comments/counts/batch${query}`, body, {
-          signal: controller.signal,
-        })
-        return data?.items || []
-      }))
-      for (const items of responses) {
-        for (const item of items) {
-          if (item?.key) ctx.commentCounts.value[item.key] = item.count || 0
+      const targetChunks = chunkCommentTargets(targets)
+      const shareId = ctx.shareMode.value ? ctx.pendingShareId.value : null
+      const projectId = !shareId ? ctx.currentProject.value?.id : null
+      const query = buildShareCredentialQuery(
+        shareId ? { share_id: shareId } : {},
+        shareId ? ctx.getShareCredential({ shareId }) : {},
+      )
+      const BATCH_CONCURRENCY = 2
+      let nextChunkIndex = 0
+      const runWorker = async () => {
+        while (nextChunkIndex < targetChunks.length) {
+          if (controller.signal.aborted) return
+          const chunk = targetChunks[nextChunkIndex++]
+          const body = projectId ? { targets: chunk, project_id: projectId } : { targets: chunk }
+          const { data } = await api.post(`/api/comments/counts/batch${query}`, body, {
+            signal: controller.signal,
+          })
+          for (const item of data?.items || []) {
+            if (!item?.key) continue
+            const nextCount = item.count || 0
+            if (ctx.commentCounts.value[item.key] !== nextCount) {
+              ctx.commentCounts.value[item.key] = nextCount
+            }
+          }
         }
       }
+      const workerCount = Math.min(BATCH_CONCURRENCY, targetChunks.length)
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
     } catch (error) {
       if (!isCanceledRequest(error, controller.signal)) {
         console.error('Failed to load tracker comment counts')
