@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import time
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -22,7 +23,13 @@ from app.models import (
     ShotRegistryEntry,
     VersionRegistryEntry,
 )
-from app.services.media_resolution import media_source_cache_identity, normalize_storage_scope as normalize_resolved_storage_scope, resolve_media_target, source_signature
+from app.services.media_resolution import (
+    media_source_cache_identity,
+    normalize_storage_scope as normalize_resolved_storage_scope,
+    resolve_media_target,
+    source_signature,
+    source_signature_from_stat,
+)
 from app.services.trackers import get_tracker_write_lock, load_tracker, save_tracker
 
 RUNTIME_STORAGE_SCOPES = {'project', 'tracker_version'}
@@ -472,42 +479,47 @@ def validate_media_asset_source(db: Session, asset: MediaAsset, full_path: Path 
     return True
 
 
-def retire_duplicate_active_media_assets(db: Session, *, project_id: str | None = None) -> int:
-    query = db.query(
-        MediaAsset.project_id,
-        MediaAsset.storage_scope,
-        MediaAsset.file_path,
-        func.count(MediaAsset.id).label('active_count'),
-    ).filter(MediaAsset.unavailable_at.is_(None))
-    if project_id is not None:
-        query = query.filter(MediaAsset.project_id == project_id)
-    duplicates = (
-        query.group_by(MediaAsset.project_id, MediaAsset.storage_scope, MediaAsset.file_path)
-        .having(func.count(MediaAsset.id) > 1)
-        .all()
+def media_asset_matches_stat(asset: MediaAsset | None, file_stat) -> bool:
+    if asset is None or asset.unavailable_at is not None or asset.unavailable_reason is not None:
+        return False
+    if not asset.content_hash or not asset.source_signature:
+        return False
+    return (
+        asset.file_size == file_stat.st_size
+        and asset.modified_at == file_stat.st_mtime
+        and asset.source_signature == source_signature_from_stat(file_stat)
     )
-    retired = 0
-    now = time.time()
-    for duplicate in duplicates:
-        assets = (
+
+
+def batch_existing_media_assets(
+    db: Session,
+    project_id: str | None,
+    storage_scope: str,
+    rel_paths: Iterable[str],
+) -> dict[str, MediaAsset]:
+    normalized_scope = normalize_storage_scope(storage_scope, default='project')
+    owner_id = _asset_owner(project_id, normalized_scope)
+    normalized_paths = list(dict.fromkeys(
+        cleaned for value in rel_paths if (cleaned := _normalize_asset_path(value))
+    ))
+    if not normalized_paths:
+        return {}
+    existing: dict[str, MediaAsset] = {}
+    chunk_size = 500
+    for start in range(0, len(normalized_paths), chunk_size):
+        chunk = normalized_paths[start:start + chunk_size]
+        rows = (
             db.query(MediaAsset)
-            .filter(MediaAsset.project_id == duplicate.project_id)
-            .filter(MediaAsset.storage_scope == duplicate.storage_scope)
-            .filter(MediaAsset.file_path == duplicate.file_path)
+            .filter(MediaAsset.project_id == owner_id)
+            .filter(MediaAsset.storage_scope == normalized_scope)
+            .filter(MediaAsset.file_path.in_(chunk))
             .filter(MediaAsset.unavailable_at.is_(None))
             .order_by(MediaAsset.updated_at.desc(), MediaAsset.created_at.desc(), MediaAsset.id.asc())
             .all()
         )
-        assets = _sort_assets_for_active_binding(db, assets)
-        for asset in assets[1:]:
-            asset.unavailable_at = now
-            asset.unavailable_reason = 'duplicate_active_generation'
-            asset.updated_at = now
-            db.add(asset)
-            retired += 1
-    if retired:
-        db.commit()
-    return retired
+        for row in rows:
+            existing.setdefault(row.file_path, row)
+    return existing
 
 
 def register_media_asset(
@@ -517,13 +529,20 @@ def register_media_asset(
     storage_scope: str = 'project',
     *,
     commit: bool = True,
+    project_root: Path | None = None,
 ) -> MediaAsset | None:
     normalized_file_path = (file_path or '').strip().strip('/')
     if not normalized_file_path:
         return None
 
     requested_scope = _require_nondurable_scope(storage_scope, default='project')
-    full_path, _job_key, resolved_scope = resolve_media_target(normalized_file_path, project_id, storage_scope=requested_scope, db=db)
+    full_path, _job_key, resolved_scope = resolve_media_target(
+        normalized_file_path,
+        project_id,
+        storage_scope=requested_scope,
+        db=db,
+        project_root=project_root,
+    )
     if not full_path or not full_path.exists() or not full_path.is_file():
         return None
 
@@ -531,7 +550,30 @@ def register_media_asset(
     now = time.time()
     effective_scope = _require_nondurable_scope(resolved_scope or requested_scope, default='project')
     owner_id = _asset_owner(project_id, effective_scope)
-    current_signature = source_signature(full_path)
+    current_signature = source_signature_from_stat(stat)
+
+    # Fast-path read check: return immediately without row locks, commits, or
+    # refreshes when a single active asset already matches the file on disk.
+    existing_active = (
+        db.query(MediaAsset)
+        .filter(MediaAsset.project_id == owner_id)
+        .filter(MediaAsset.storage_scope == effective_scope)
+        .filter(MediaAsset.file_path == normalized_file_path)
+        .filter(MediaAsset.unavailable_at.is_(None))
+        .order_by(MediaAsset.updated_at.desc(), MediaAsset.created_at.desc(), MediaAsset.id.asc())
+        .limit(2)
+        .all()
+    )
+    if (
+        len(existing_active) == 1
+        and existing_active[0].source_signature == current_signature
+        and existing_active[0].content_hash
+        and existing_active[0].file_size == stat.st_size
+        and existing_active[0].modified_at == stat.st_mtime
+        and existing_active[0].unavailable_reason is None
+    ):
+        return existing_active[0]
+
     current_fingerprint: str | None = None
 
     def get_current_fingerprint() -> str | None:
@@ -540,7 +582,7 @@ def register_media_asset(
             current_fingerprint = content_fingerprint(full_path)
         return current_fingerprint
 
-    def upsert_once() -> tuple[MediaAsset, list[MediaAsset]]:
+    def upsert_once() -> tuple[MediaAsset, list[MediaAsset], bool]:
         retired_assets: list[MediaAsset] = []
         active_assets = _active_assets_for_binding(db, project_id=owner_id, storage_scope=effective_scope, file_path=normalized_file_path)
         asset = active_assets[0] if active_assets else None
@@ -548,8 +590,6 @@ def register_media_asset(
             retire_media_asset(db, duplicate, 'duplicate_active_generation')
             retired_assets.append(duplicate)
 
-        # Listing an unchanged file must not turn every refresh into a write.
-        # Keep the caller's commit behavior, including any pending changes.
         if (
             asset is not None
             and not retired_assets
@@ -559,7 +599,7 @@ def register_media_asset(
             and asset.modified_at == stat.st_mtime
             and asset.unavailable_reason is None
         ):
-            return asset, retired_assets
+            return asset, retired_assets, False
 
         if asset is not None and not asset.source_signature:
             asset.source_signature = current_signature
@@ -599,19 +639,21 @@ def register_media_asset(
             asset.unavailable_reason = None
             asset.updated_at = now
         db.add(asset)
-        return asset, retired_assets
+        return asset, retired_assets, True
 
     last_error: IntegrityError | None = None
     for attempt in range(UNIQUE_BINDING_RETRY_LIMIT):
         try:
             if commit:
-                asset, retired_assets = upsert_once()
-                _commit_and_cleanup(db, retired_assets)
-                db.refresh(asset)
+                asset, retired_assets, changed = upsert_once()
+                if changed or retired_assets:
+                    _commit_and_cleanup(db, retired_assets)
+                    db.refresh(asset)
                 return asset
             with db.begin_nested():
-                asset, _retired_assets = upsert_once()
-                db.flush()
+                asset, _retired_assets, changed = upsert_once()
+                if changed:
+                    db.flush()
             return asset
         except IntegrityError as exc:
             last_error = exc
@@ -891,67 +933,3 @@ def update_media_assets_under_prefix(
     else:
         db.flush()
     return assets
-
-
-def delete_media_assets_under_path(
-    db: Session,
-    project_id: str,
-    file_path: str,
-    *,
-    recursive: bool = False,
-    storage_scopes: set[str] | None = None,
-    commit: bool = True,
-) -> list[str]:
-    normalized_path = _normalize_asset_path(file_path)
-    if not normalized_path:
-        raise HTTPException(status_code=400, detail='Asset path is required')
-
-    query = db.query(MediaAsset).filter(MediaAsset.project_id == project_id)
-    if recursive:
-        like_prefix = f'{escape_like_path(normalized_path)}/%'
-        query = query.filter(or_(MediaAsset.file_path == normalized_path, MediaAsset.file_path.like(like_prefix, escape='\\')))
-    else:
-        query = query.filter(MediaAsset.file_path == normalized_path)
-
-    normalized_scopes = None
-    if storage_scopes is not None:
-        normalized_scopes = {normalize_storage_scope(scope) for scope in storage_scopes if normalize_storage_scope(scope)}
-        if normalized_scopes:
-            query = query.filter(MediaAsset.storage_scope.in_(sorted(normalized_scopes)))
-
-    assets = query.all()
-    removed_ids = [asset.id for asset in assets]
-    if not assets:
-        return removed_ids
-
-    for asset in assets:
-        retire_media_asset(db, asset, 'deleted')
-    if commit:
-        _commit_and_cleanup(db, assets)
-    else:
-        db.flush()
-    return removed_ids
-
-
-def backfill_tracker_media_asset_ids(db: Session, project_id: str, tracker_name: str) -> dict:
-    updated_versions = 0
-    scanned_versions = 0
-
-    with get_tracker_write_lock(project_id, tracker_name):
-        tracker = load_tracker(project_id, tracker_name)
-        changed = False
-        for shot in tracker.get('shots', []) or []:
-            for version in shot.get('versions', []) or []:
-                file_path = (version or {}).get('file_path')
-                if not file_path:
-                    continue
-                scanned_versions += 1
-                asset = register_media_asset(db, project_id, file_path, storage_scope='tracker_version')
-                if asset and not version.get('media_asset_id'):
-                    version['media_asset_id'] = asset.id
-                    updated_versions += 1
-                    changed = True
-        if changed:
-            save_tracker(project_id, tracker_name, tracker, compute_stats=False)
-
-    return {'scanned_versions': scanned_versions, 'updated_versions': updated_versions}

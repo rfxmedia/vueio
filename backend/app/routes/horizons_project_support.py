@@ -5,9 +5,9 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.db import get_db
@@ -30,20 +30,25 @@ from app.services.hls_streaming import get_hls_thumbnail_source
 from app.services.horizon_pages import get_horizon_page_by_ref, page_allows_path
 from app.services.media import (
     DELIVERY_POSTER_WIDTH,
+    ENTITY_COVER_MAX_WIDTH,
     IMAGE_EXTENSIONS,
     THUMBNAIL_WIDTH,
     VIDEO_EXTENSIONS,
     build_thumbnail_response,
+    cached_file_response,
+    cached_image_media_type,
     format_duration_label,
     format_size,
     get_video_duration_quick,
     probe_cached_video_durations,
     queue_thumbnail_generation,
+    save_resized_webp_bytes,
 )
 from app.services.media_serving import MAX_CUSTOM_THUMBNAIL_BYTES, DownloadAuditSpec, serve_zip_entries
 from app.services.upload_payloads import read_bounded_upload, require_valid_image
 from app.services.horizon_entity_thumbnails import (
     build_horizon_entity_upload_name,
+    entity_thumbnail_cache_control,
     get_horizon_entity_thumbnail_record,
     get_horizon_entity_upload_path,
     project_thumbnail_snapshot,
@@ -195,11 +200,17 @@ def _set_project_thumbnail_marker(db: Session, project_id: str):
     update_horizon_project(db, project_id, thumbnail_path=marker, fields_set={'thumbnail_path'})
 
 
-def _build_project_thumbnail_response(full_path: Path, thumb_path: Path, *, missing_detail: str, cache_key: str | None, queue_missing: bool, delivery_poster: bool):
-    preferred_source = None if delivery_poster else (get_hls_thumbnail_source(cache_key) if cache_key else None)
+def _build_project_thumbnail_response(full_path: Path, thumb_path: Path, *, missing_detail: str, cache_key: str | None, queue_missing: bool, delivery_poster: bool, request: Request | None = None):
+    has_cached = False
+    try:
+        has_cached = thumb_path.exists() and thumb_path.stat().st_size > 0
+    except OSError:
+        has_cached = False
+    preferred_source = None if (delivery_poster or has_cached) else (get_hls_thumbnail_source(cache_key) if cache_key else None)
     return build_thumbnail_response(
         full_path,
         thumb_path,
+        request=request,
         missing_detail=missing_detail,
         preferred_video_source=preferred_source,
         queue_missing=queue_missing,
@@ -207,12 +218,12 @@ def _build_project_thumbnail_response(full_path: Path, thumb_path: Path, *, miss
     )
 
 
-def _resolve_legacy_project_thumbnail(db: Session, project_id: str, project, user: dict | None, access_role: str | None, *, queue_missing: bool = True, delivery_poster: bool = False):
+def _resolve_legacy_project_thumbnail(db: Session, project_id: str, project, user: dict | None, access_role: str | None, *, queue_missing: bool = True, delivery_poster: bool = False, request: Request | None = None):
     original_marker = project.thumbnail_path
     thumbnail_path = str(original_marker or '').strip()
     if thumbnail_path and thumbnail_path.startswith('__uploaded_project_'):
         upload_path = settings.thumbnail_dir / f'project_{project_id}.jpg'
-        response = project_thumbnail_snapshot(project_id, f'legacy:{thumbnail_path}', cached=upload_path, poster=delivery_poster)
+        response = project_thumbnail_snapshot(project_id, f'legacy:{thumbnail_path}', request=request, cached=upload_path, poster=delivery_poster)
         if response is not None:
             return response
         raise HTTPException(status_code=404, detail='No project thumbnail')
@@ -230,7 +241,7 @@ def _resolve_legacy_project_thumbnail(db: Session, project_id: str, project, use
             access_role=access_role,
             delivery_poster=delivery_poster,
         )
-        return _build_project_thumbnail_response(full_path, thumb_path, missing_detail='No project thumbnail', cache_key=cache_key, queue_missing=queue_missing, delivery_poster=delivery_poster)
+        return _build_project_thumbnail_response(full_path, thumb_path, missing_detail='No project thumbnail', cache_key=cache_key, queue_missing=queue_missing, delivery_poster=delivery_poster, request=request)
 
     asset = db.get(MediaAsset, thumbnail_path.removeprefix('__auto_asset__:')) if thumbnail_path.startswith('__auto_asset__:') else None
     if asset is not None and is_extra_only_asset(db, project_id, asset.id):
@@ -246,7 +257,7 @@ def _resolve_legacy_project_thumbnail(db: Session, project_id: str, project, use
             db.commit()
             db.refresh(project)
             if not changed:
-                return resolve_horizon_entity_thumbnail_response(db, project_id, 'project', None, user=user, access_role=access_role, project=project, queue_missing=queue_missing, delivery_poster=delivery_poster)
+                return resolve_horizon_entity_thumbnail_response(db, project_id, 'project', None, user=user, access_role=access_role, project=project, queue_missing=queue_missing, delivery_poster=delivery_poster, request=request)
     if not asset or asset.project_id != project_id or not can_access_horizon_media_asset_id(db, project_id, asset.id, user=user, access_role=access_role):
         raise HTTPException(status_code=404, detail='No project thumbnail')
     if access_role == 'share':
@@ -256,7 +267,7 @@ def _resolve_legacy_project_thumbnail(db: Session, project_id: str, project, use
     identity = f'auto:{asset.id}'
     cache_identity = stored_media_asset_cache_identity(asset)
     cached = delivery_poster_cache_path_for_identity(cache_identity) if delivery_poster else generated_thumbnail_cache_path_for_identity(cache_identity)
-    response = project_thumbnail_snapshot(project_id, identity, cached=cached, poster=delivery_poster)
+    response = project_thumbnail_snapshot(project_id, identity, request=request, cached=cached, poster=delivery_poster)
     if response is not None:
         return response
     full_path, cache_key, _storage_scope = resolve_media_asset_path(asset, project_id=project_id, db=db)
@@ -264,10 +275,10 @@ def _resolve_legacy_project_thumbnail(db: Session, project_id: str, project, use
         raise HTTPException(status_code=404, detail='No project thumbnail')
     cache_identity = cache_key or f'asset:{asset.id}'
     thumb_path = delivery_poster_cache_path_for_identity(cache_identity) if delivery_poster else generated_thumbnail_cache_path_for_identity(cache_identity)
-    return project_thumbnail_snapshot(project_id, identity, source=full_path, cached=thumb_path, poster=delivery_poster, queue_missing=queue_missing)
+    return project_thumbnail_snapshot(project_id, identity, request=request, source=full_path, cached=thumb_path, poster=delivery_poster, queue_missing=queue_missing)
 
 
-def resolve_horizon_entity_thumbnail_response(db: Session, project_id: str, entity_type: str, entity_path: str | None, *, user: dict | None = None, access_role: str | None = None, project=None, queue_missing: bool = True, delivery_poster: bool = False):
+def resolve_horizon_entity_thumbnail_response(db: Session, project_id: str, entity_type: str, entity_path: str | None, *, user: dict | None = None, access_role: str | None = None, project=None, queue_missing: bool = True, delivery_poster: bool = False, request: Request | None = None):
     try:
         normalized_type, normalized_path = normalize_horizon_thumbnail_entity(entity_type, entity_path)
     except ValueError as exc:
@@ -279,11 +290,16 @@ def resolve_horizon_entity_thumbnail_response(db: Session, project_id: str, enti
             upload_name = str(record.get('upload_name') or '').strip()
             upload_path = get_horizon_entity_upload_path(upload_name)
             if normalized_type == 'project' and upload_name:
-                response = project_thumbnail_snapshot(project_id, f'uploaded:{upload_name}:{record.get("updated_at", "")}', source=upload_path, poster=delivery_poster, queue_missing=queue_missing)
+                response = project_thumbnail_snapshot(project_id, f'uploaded:{upload_name}:{record.get("updated_at", "")}', request=request, source=upload_path, poster=delivery_poster, queue_missing=queue_missing)
                 if response is not None:
                     return response
             if upload_name and upload_path.exists():
-                return FileResponse(upload_path)
+                return cached_file_response(
+                    upload_path,
+                    request=request,
+                    media_type=cached_image_media_type(upload_path),
+                    headers={'Cache-Control': entity_thumbnail_cache_control(request)},
+                )
             raise HTTPException(status_code=404, detail='No thumbnail uploaded')
         if mode == 'source':
             source_path = str(record.get('source_path') or '').strip()
@@ -300,7 +316,7 @@ def resolve_horizon_entity_thumbnail_response(db: Session, project_id: str, enti
                 cached = delivery_poster_cache_path_for_identity(key) if delivery_poster else generated_thumbnail_cache_path_for_identity(key)
                 if delivery_poster and not cached.is_file():
                     cached = generated_thumbnail_cache_path_for_identity(key)
-                response = project_thumbnail_snapshot(project_id, identity, cached=cached, poster=delivery_poster)
+                response = project_thumbnail_snapshot(project_id, identity, request=request, cached=cached, poster=delivery_poster)
                 if response is not None:
                     return response
             _source_path, full_path, thumb_path, _resolved_scope, cache_key = _resolve_horizons_thumbnail_source(
@@ -313,11 +329,11 @@ def resolve_horizon_entity_thumbnail_response(db: Session, project_id: str, enti
                 delivery_poster=delivery_poster,
             )
             if normalized_type == 'project':
-                return project_thumbnail_snapshot(project_id, identity, source=full_path, cached=thumb_path, poster=delivery_poster, queue_missing=queue_missing)
-            return _build_project_thumbnail_response(full_path, thumb_path, missing_detail='No thumbnail', cache_key=cache_key, queue_missing=queue_missing, delivery_poster=delivery_poster)
+                return project_thumbnail_snapshot(project_id, identity, request=request, source=full_path, cached=thumb_path, poster=delivery_poster, queue_missing=queue_missing)
+            return _build_project_thumbnail_response(full_path, thumb_path, missing_detail='No thumbnail', cache_key=cache_key, queue_missing=queue_missing, delivery_poster=delivery_poster, request=request)
 
     if normalized_type == 'project':
-        return _resolve_legacy_project_thumbnail(db, project_id, project or get_horizon_project(db, project_id), user, access_role, queue_missing=queue_missing, delivery_poster=delivery_poster)
+        return _resolve_legacy_project_thumbnail(db, project_id, project or get_horizon_project(db, project_id), user, access_role, queue_missing=queue_missing, delivery_poster=delivery_poster, request=request)
 
     raise HTTPException(status_code=404, detail='No folder thumbnail')
 
@@ -468,53 +484,61 @@ async def upload_horizons_project_thumbnail(
     relative to the project folder. The image must be 20 MiB or smaller. It
     replaces the old cover. An old uploaded cover image is deleted.
     """
-    user, access_role, _project = _require_horizons_editor(project_id, vueio_session, db)
-    try:
-        normalized_type, normalized_path = normalize_horizon_thumbnail_entity(entity_type, path)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail='Invalid thumbnail target') from exc
-    normalized_path = _authorize_thumbnail_mutation(db, project_id, user, access_role, normalized_type, normalized_path)
     filename = file.filename or 'thumbnail.jpg'
     ext = Path(filename).suffix.lower()
     if ext not in IMAGE_EXTENSIONS and not str(file.content_type or '').startswith('image/'):
         raise HTTPException(status_code=400, detail='Upload must be an image')
+
+    def _authorize():
+        user, access_role, _project = _require_horizons_editor(project_id, vueio_session, db)
+        try:
+            normalized_type, normalized_path = normalize_horizon_thumbnail_entity(entity_type, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail='Invalid thumbnail target') from exc
+        normalized_path = _authorize_thumbnail_mutation(db, project_id, user, access_role, normalized_type, normalized_path)
+        return normalized_type, normalized_path
+
+    normalized_type, normalized_path = await run_in_threadpool(_authorize)
 
     contents = await read_bounded_upload(
         file,
         max_bytes=MAX_CUSTOM_THUMBNAIL_BYTES,
         too_large_detail='Thumbnail image is too large',
     )
-    require_valid_image(contents, detail='Thumbnail image is invalid')
 
-    existing = get_horizon_entity_thumbnail_record(project_id, normalized_type, normalized_path)
-    if existing and str(existing.get('mode') or '').strip().lower() == 'uploaded':
-        old_upload_name = str(existing.get('upload_name') or '').strip()
-        old_upload_path = get_horizon_entity_upload_path(old_upload_name)
-        if old_upload_name and old_upload_path.exists():
-            try:
-                old_upload_path.unlink()
-            except Exception:
-                pass
+    def _store_resized():
+        require_valid_image(contents, detail='Thumbnail image is invalid')
 
-    upload_name = build_horizon_entity_upload_name(project_id, normalized_type, normalized_path, filename)
-    upload_path = get_horizon_entity_upload_path(upload_name)
-    upload_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(upload_path, 'wb') as handle:
-        handle.write(contents)
+        existing = get_horizon_entity_thumbnail_record(project_id, normalized_type, normalized_path)
+        if existing and str(existing.get('mode') or '').strip().lower() == 'uploaded':
+            old_upload_name = str(existing.get('upload_name') or '').strip()
+            old_upload_path = get_horizon_entity_upload_path(old_upload_name)
+            if old_upload_name and old_upload_path.exists():
+                try:
+                    old_upload_path.unlink()
+                except Exception:
+                    pass
 
-    set_horizon_entity_thumbnail_record(project_id, normalized_type, {
-        'mode': 'uploaded',
-        'upload_name': upload_name,
-        'updated_at': time.time(),
-    }, normalized_path)
-    if normalized_type == 'project':
-        _set_project_thumbnail_marker(db, project_id)
-    return {'status': 'success', 'entity_type': normalized_type, 'path': normalized_path, 'upload_name': upload_name}
+        upload_name = build_horizon_entity_upload_name(project_id, normalized_type, normalized_path, filename)
+        upload_path = get_horizon_entity_upload_path(upload_name)
+        max_width = ENTITY_COVER_MAX_WIDTH if normalized_type == 'project' else THUMBNAIL_WIDTH
+        save_resized_webp_bytes(contents, upload_path, max_width=max_width, quality=82)
+
+        set_horizon_entity_thumbnail_record(project_id, normalized_type, {
+            'mode': 'uploaded',
+            'upload_name': upload_name,
+            'updated_at': time.time(),
+        }, normalized_path)
+        if normalized_type == 'project':
+            _set_project_thumbnail_marker(db, project_id)
+        return {'status': 'success', 'entity_type': normalized_type, 'path': normalized_path, 'upload_name': upload_name}
+
+    return await run_in_threadpool(_store_resized)
 
 
 @router.head('/api/horizons/projects/{project_id}/thumbnail/uploaded', deprecated=True)
 @router.get('/api/horizons/projects/{project_id}/thumbnail/uploaded', deprecated=True, summary='Get an old uploaded project cover')
-def get_uploaded_horizons_project_thumbnail(project_id: str, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+def get_uploaded_horizons_project_thumbnail(project_id: str, request: Request, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     """Return a project cover image from the old upload store, if one exists.
 
     Covers from the current upload route are not served here. To get the
@@ -523,7 +547,12 @@ def get_uploaded_horizons_project_thumbnail(project_id: str, vueio_session: str 
     _user, _access_role, _project = _require_horizons_viewer(project_id, vueio_session, x_vueio_agent_key, db)
     thumb_path = settings.thumbnail_dir / f'project_{project_id}.jpg'
     if thumb_path.exists():
-        return FileResponse(thumb_path, media_type='image/jpeg')
+        return cached_file_response(
+            thumb_path,
+            request=request,
+            media_type=cached_image_media_type(thumb_path),
+            headers={'Cache-Control': 'private, max-age=3600'},
+        )
     raise HTTPException(status_code=404, detail='No uploaded thumbnail')
 
 
@@ -531,6 +560,7 @@ def get_uploaded_horizons_project_thumbnail(project_id: str, vueio_session: str 
 @router.get('/api/horizons/projects/{project_id}/thumbnail/resolved', summary='Get a project or folder cover')
 def get_resolved_horizons_project_thumbnail(
     project_id: str,
+    request: Request,
     entity_type: str = 'project',
     path: str | None = None,
     share_id: str | None = None,
@@ -546,7 +576,7 @@ def get_resolved_horizons_project_thumbnail(
     For a folder, set `entity_type` to 'folder' and `path` to the folder,
     relative to the project folder. `variant=poster` gives a larger image. If
     the project has no chosen cover, the server picks a project file and keeps
-    it as the cover. A placeholder is returned while an image is made;
+    it as the cover. A 202 response is returned while an image is made;
     `cached_only` does not start that work.
     """
     user, access_role, project = _resolve_horizons_thumbnail_viewer(project_id, vueio_session, x_vueio_agent_key, share_id, share_token, entity_type, path, db)
@@ -560,6 +590,7 @@ def get_resolved_horizons_project_thumbnail(
         project=project,
         queue_missing=not cached_only,
         delivery_poster=_is_delivery_thumbnail_variant(variant),
+        request=request,
     )
 
 

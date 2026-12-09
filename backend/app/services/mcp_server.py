@@ -9,9 +9,12 @@ else is reached through find_actions, describe_action and the two call tools.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 from urllib.parse import urlsplit
+
+from PIL import Image, ImageOps
 
 import mcp_types as types
 from mcp.server.caching import CacheHint
@@ -178,6 +181,38 @@ def _detail(response: ActionResponse) -> str:
     return agent_actions.clean_text(str(detail))
 
 
+def _sniff_image_mime(body: bytes) -> str:
+    if body.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if body.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if body.startswith((b'GIF87a', b'GIF89a')):
+        return 'image/gif'
+    if len(body) >= 12 and body[:4] == b'RIFF' and body[8:12] == b'WEBP':
+        return 'image/webp'
+    return ''
+
+
+def _prepare_mcp_image(body: bytes, media_type: str) -> tuple[bytes, str] | None:
+    """Ensure an image (including WebP or oversized Retina PNG / animated GIF) fits MCP image limits."""
+    if len(body) <= MAX_IMAGE_BYTES and media_type in ('image/png', 'image/jpeg', 'image/webp'):
+        return body, media_type
+    try:
+        with Image.open(io.BytesIO(body)) as img:
+            img.seek(0)
+            frame = ImageOps.exif_transpose(img).convert('RGB')
+            frame.thumbnail((1920, 1920), Image.Resampling.LANCZOS)
+            for quality in (88, 78, 65):
+                buf = io.BytesIO()
+                frame.save(buf, format='JPEG', quality=quality, optimize=True)
+                out = buf.getvalue()
+                if len(out) <= MAX_IMAGE_BYTES:
+                    return out, 'image/jpeg'
+    except Exception:
+        return None
+    return None
+
+
 def _result(action: Action, response: ActionResponse) -> types.CallToolResult:
     if response.status >= 400:
         hint = _FAILURE_HINTS.get(response.status, '')
@@ -190,10 +225,16 @@ def _result(action: Action, response: ActionResponse) -> types.CallToolResult:
     if not response.body:
         return _text(pending or ('Done.' if not action.reads else 'There is nothing to show.'))
     media_type = response.content_type.split(';', 1)[0].strip().lower()
+    if not media_type or media_type == 'application/octet-stream':
+        sniffed = _sniff_image_mime(response.body)
+        if sniffed:
+            media_type = sniffed
     if media_type.startswith('image/') and media_type != 'image/svg+xml':
-        if len(response.body) > MAX_IMAGE_BYTES:
+        prepared = _prepare_mcp_image(response.body, media_type)
+        if not prepared:
             return _text('The image is too large to show here.')
-        return types.CallToolResult(content=[types.ImageContent(type='image', data=base64.b64encode(response.body).decode(), mime_type=media_type)])
+        img_bytes, img_mime = prepared
+        return types.CallToolResult(content=[types.ImageContent(type='image', data=base64.b64encode(img_bytes).decode(), mime_type=img_mime)])
     if response.is_json:
         try:
             text = json.dumps(_compact(response.json()), ensure_ascii=False, separators=(',', ':'))

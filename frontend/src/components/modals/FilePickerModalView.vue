@@ -181,39 +181,47 @@
         </div>
       </div>
 
-      <div class="fp-list" :class="{ 'is-version-picker': isVersionPickerMode }">
+      <div
+        ref="listScrollEl"
+        class="fp-list"
+        :class="{ 'is-version-picker': isVersionPickerMode }"
+        @scroll.passive="handleListScroll"
+      >
         <template v-if="isVersionPickerMode">
           <button
-            v-for="item in versionPickerBrowserItems"
-            :key="item.path"
+            v-for="row in visibleVersionPickerRows"
+            :key="row.key"
             type="button"
             class="fp-list-row"
-            :class="{ 'is-selected': versionPickerSelectedCandidatePath === item.path, 'is-folder': item.type === 'folder' }"
-            @click="pickerSelect(item)"
+            :class="{ 'is-selected': versionPickerSelectedCandidatePath === row.item.path, 'is-folder': row.isFolder }"
+            @click="pickerSelect(row.item)"
           >
-            <div v-if="item.type !== 'folder'" class="fp-list-thumb">
+            <div v-if="!row.isFolder" class="fp-list-thumb">
               <VMediaThumbnail
-                :src="getThumbnailUrl(getPickerItemMedia(item))"
-                :alt="item.name"
-                @visible="requestPickerItemMediaInfo(item)"
+                :src="row.thumbnailUrl"
+                :alt="row.item.name"
+                @visible="requestPickerItemMediaInfo(row.item)"
               />
-              <span v-if="getMediaDurationLabel(getPickerItemMedia(item))" class="fp-list-duration">{{ getMediaDurationLabel(getPickerItemMedia(item)) }}</span>
+              <span v-if="row.durationLabel" class="fp-list-duration">{{ row.durationLabel }}</span>
             </div>
             <div v-else class="fp-list-icon" aria-hidden="true">
               <svg class="icon"><use href="#icon-folder" /></svg>
             </div>
             <div class="fp-list-copy">
-              <span class="v-truncate fp-list-name">{{ item.name }}</span>
-              <span v-if="item.type !== 'folder'" class="fp-list-meta v-truncate">
-                {{ getFileMetaLine(item) }}
-              </span>
-              <span v-else class="fp-list-meta v-truncate">Folder</span>
+              <span class="v-truncate fp-list-name">{{ row.item.name }}</span>
+              <span class="fp-list-meta v-truncate">{{ row.metaLine }}</span>
             </div>
             <span class="fp-list-trail" aria-hidden="true">
-              <svg v-if="item.type === 'folder'" class="icon fp-list-chevron"><use href="#icon-chevron-down" /></svg>
-              <svg v-else-if="versionPickerSelectedCandidatePath === item.path" class="icon fp-list-check"><use href="#icon-check" /></svg>
+              <svg v-if="row.isFolder" class="icon fp-list-chevron"><use href="#icon-chevron-down" /></svg>
+              <svg v-else-if="versionPickerSelectedCandidatePath === row.item.path" class="icon fp-list-check"><use href="#icon-check" /></svg>
             </span>
           </button>
+
+          <div v-if="remainingWindowedItemCount > 0" class="fp-load-more">
+            <button type="button" class="v-btn v-btn-secondary v-btn-sm" @click="expandRenderWindow">
+              Show {{ Math.min(PICKER_WINDOW_STEP, remainingWindowedItemCount) }} more ({{ remainingWindowedItemCount }} remaining)
+            </button>
+          </div>
 
           <div v-if="!versionPickerBrowserItems.length" class="fp-empty">
             <svg class="icon"><use href="#icon-search" /></svg>
@@ -223,88 +231,91 @@
 
         <template v-else>
           <div
-            v-for="item in pickerFiles"
-            :key="[item.type, item.id, item.media_asset_id, item.path].filter(Boolean).join(':')"
-            class="fp-list-row"
-            :class="{ 'is-selected': isPickerSelected(item), 'is-folder': item.type === 'folder' }"
+            v-for="row in visiblePickerRows"
+            :key="row.key"
+            class="fp-list-row has-main"
+            :class="{ 'is-selected': isPickerSelected(row.item), 'is-folder': row.isFolder }"
           >
             <button
               type="button"
               class="fp-list-main"
-              :aria-pressed="isMultiSelectPickerMode && item.type !== 'folder' ? isPickerSelected(item) : undefined"
-              @click="pickerSelect(item)"
+              :aria-pressed="isMultiSelectPickerMode && !row.isFolder ? isPickerSelected(row.item) : undefined"
+              @click="pickerSelect(row.item)"
             >
-              <span v-if="isMediaPickerItem(item)" class="fp-list-thumb">
+              <span v-if="row.isMedia" class="fp-list-thumb">
                 <VMediaThumbnail
-                  :src="getThumbnailUrl(getPickerItemMedia(item))"
-                  :alt="item.name"
-                  @visible="requestPickerItemMediaInfo(item)"
+                  :src="row.thumbnailUrl"
+                  :alt="row.item.name"
+                  @visible="requestPickerItemMediaInfo(row.item)"
                 />
-                <span v-if="getMediaDurationLabel(getPickerItemMedia(item))" class="fp-list-duration">{{ getMediaDurationLabel(getPickerItemMedia(item)) }}</span>
+                <span v-if="row.durationLabel" class="fp-list-duration">{{ row.durationLabel }}</span>
               </span>
               <span v-else class="fp-list-icon" aria-hidden="true">
                 <svg class="icon">
-                  <use :href="getPickerItemIcon(item)" />
+                  <use :href="row.icon" />
                 </svg>
               </span>
               <span class="fp-list-copy">
-                <span class="v-truncate fp-list-name">{{ item.name }}</span>
-                <span v-if="pickerMode === 'shot-import' && item.type !== 'folder' && getMediaDurationLabel(getPickerItemMedia(item))" class="fp-list-meta v-truncate">
-                  {{ getMediaDurationLabel(getPickerItemMedia(item)) }}
-                </span>
-                <span v-else-if="getPickerItemMeta(item)" class="fp-list-meta v-truncate">{{ getPickerItemMeta(item) }}</span>
+                <span class="v-truncate fp-list-name">{{ row.item.name }}</span>
+                <span v-if="row.meta" class="fp-list-meta v-truncate">{{ row.meta }}</span>
               </span>
               <span
-                v-if="isMultiSelectPickerMode && item.type !== 'folder'"
+                v-if="isMultiSelectPickerMode && !row.isFolder"
                 class="fp-list-checkbox"
-                :class="{ 'is-checked': isPickerSelected(item) }"
+                :class="{ 'is-checked': isPickerSelected(row.item) }"
                 aria-hidden="true"
               >
-                <svg v-if="isPickerSelected(item)" class="icon"><use href="#icon-check" /></svg>
+                <svg v-if="isPickerSelected(row.item)" class="icon"><use href="#icon-check" /></svg>
               </span>
               <span v-else class="fp-list-trail" aria-hidden="true">
-                <svg v-if="item.type === 'folder'" class="icon fp-list-chevron"><use href="#icon-chevron-down" /></svg>
-                <svg v-else-if="isPickerSelected(item)" class="icon fp-list-check"><use href="#icon-check" /></svg>
+                <svg v-if="row.isFolder" class="icon fp-list-chevron"><use href="#icon-chevron-down" /></svg>
+                <svg v-else-if="isPickerSelected(row.item)" class="icon fp-list-check"><use href="#icon-check" /></svg>
               </span>
             </button>
             <button
-              v-if="pickerMode === 'shot-import' && item.type === 'folder'"
+              v-if="pickerMode === 'shot-import' && row.isFolder"
               type="button"
               class="fp-list-action v-btn v-btn-quiet v-btn-sm"
               :disabled="shotImportApplyBusy"
-              @click.stop="importFolder(item)"
+              @click.stop="importFolder(row.item)"
             >
               <svg class="icon" :class="{ 'is-spinning': shotImportApplyBusy }"><use :href="shotImportApplyBusy ? '#icon-loader' : '#icon-download'" /></svg>
               <span class="fp-list-action-label">{{ shotImportApplyBusy ? 'Importing…' : 'Import all' }}</span>
             </button>
             <button
-              v-else-if="pickerMode === 'comment-reference' && item.type === 'folder'"
+              v-else-if="pickerMode === 'comment-reference' && row.isFolder"
               type="button"
               class="fp-list-action v-btn v-btn-quiet v-btn-sm"
-              :class="{ 'is-selected': isPickerSelected(item) }"
-              :aria-pressed="isPickerSelected(item)"
-              @click.stop="pickerSelect({ ...item, _selectFolder: true })"
+              :class="{ 'is-selected': isPickerSelected(row.item) }"
+              :aria-pressed="isPickerSelected(row.item)"
+              @click.stop="pickerSelect({ ...row.item, _selectFolder: true })"
             >
-              <svg class="icon"><use :href="isPickerSelected(item) ? '#icon-check' : '#icon-link'" /></svg>
-              <span class="fp-list-action-label">{{ isPickerSelected(item) ? 'Attached' : 'Attach' }}</span>
+              <svg class="icon"><use :href="isPickerSelected(row.item) ? '#icon-check' : '#icon-link'" /></svg>
+              <span class="fp-list-action-label">{{ isPickerSelected(row.item) ? 'Attached' : 'Attach' }}</span>
             </button>
             <button
-              v-else-if="pickerMode === 'project-link' && item.type === 'folder'"
+              v-else-if="pickerMode === 'project-link' && row.isFolder"
               type="button"
               class="fp-list-action v-btn v-btn-quiet v-btn-sm"
-              @click.stop="linkFolderToProject(item.path)"
+              @click.stop="linkFolderToProject(row.item.path)"
             >
               <svg class="icon"><use href="#icon-link" /></svg>
               <span class="fp-list-action-label">Link</span>
             </button>
             <button
-              v-else-if="pickerMode === 'page-resource' && item.type === 'folder'"
+              v-else-if="pickerMode === 'page-resource' && row.isFolder"
               type="button"
               class="fp-list-action v-btn v-btn-quiet v-btn-sm"
-              @click.stop="pickerSelect({ ...item, _selectFolder: true })"
+              @click.stop="pickerSelect({ ...row.item, _selectFolder: true })"
             >
               <svg class="icon"><use href="#icon-plus" /></svg>
               <span class="fp-list-action-label">Add</span>
+            </button>
+          </div>
+
+          <div v-if="remainingWindowedItemCount > 0" class="fp-load-more">
+            <button type="button" class="v-btn v-btn-secondary v-btn-sm" @click="expandRenderWindow">
+              Show {{ Math.min(PICKER_WINDOW_STEP, remainingWindowedItemCount) }} more ({{ remainingWindowedItemCount }} remaining)
             </button>
           </div>
 
@@ -384,11 +395,13 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import VMediaThumbnail from '../media/VMediaThumbnail.vue'
 import { VModal, VModalHeader, VTabs } from '../primitives'
 
 const filePickerTitleId = 'file-picker-modal-title'
+const PICKER_WINDOW_INITIAL = 80
+const PICKER_WINDOW_STEP = 80
 
 const props = defineProps({
   show: { type: Boolean, required: true },
@@ -584,11 +597,10 @@ function getPickerItemMeta(item) {
   return ''
 }
 
-function getFileMetaLine(item) {
+function buildFileMetaLine(item, durationLabel) {
   if (!item) return ''
-  const duration = props.getMediaDurationLabel(props.getPickerItemMedia(item))
   const parts = []
-  if (duration) parts.push(duration)
+  if (durationLabel) parts.push(durationLabel)
   if (item.size_formatted) parts.push(item.size_formatted)
   if (!parts.length) {
     if (item.is_video || item.type === 'video') return 'Video'
@@ -597,6 +609,82 @@ function getFileMetaLine(item) {
   }
   return parts.join(' · ')
 }
+
+const listScrollEl = ref(null)
+const renderedItemLimit = ref(PICKER_WINDOW_INITIAL)
+
+const remainingWindowedItemCount = computed(() => Math.max(0, pickerCount.value - renderedItemLimit.value))
+
+const visibleVersionPickerRows = computed(() => {
+  if (!props.isVersionPickerMode) return []
+  return props.versionPickerBrowserItems.slice(0, renderedItemLimit.value).map((item) => {
+    const isFolder = item.type === 'folder'
+    const media = isFolder ? null : props.getPickerItemMedia(item)
+    const durationLabel = media ? props.getMediaDurationLabel(media) : ''
+    return {
+      key: item.path,
+      item,
+      isFolder,
+      thumbnailUrl: media ? props.getThumbnailUrl(media) : '',
+      durationLabel,
+      metaLine: isFolder ? 'Folder' : buildFileMetaLine(item, durationLabel),
+    }
+  })
+})
+
+const visiblePickerRows = computed(() => {
+  if (props.isVersionPickerMode) return []
+  return props.pickerFiles.slice(0, renderedItemLimit.value).map((item) => {
+    const isFolder = item.type === 'folder'
+    const isMedia = isMediaPickerItem(item)
+    const media = isMedia || (!isFolder && props.pickerMode === 'shot-import')
+      ? props.getPickerItemMedia(item)
+      : null
+    const durationLabel = media ? props.getMediaDurationLabel(media) : ''
+    const meta = props.pickerMode === 'shot-import' && !isFolder && durationLabel
+      ? durationLabel
+      : getPickerItemMeta(item)
+    return {
+      key: [item.type, item.id, item.media_asset_id, item.path].filter(Boolean).join(':'),
+      item,
+      isFolder,
+      isMedia,
+      icon: isMedia ? '' : getPickerItemIcon(item),
+      thumbnailUrl: isMedia && media ? props.getThumbnailUrl(media) : '',
+      durationLabel,
+      meta,
+    }
+  })
+})
+
+function expandRenderWindow() {
+  if (renderedItemLimit.value >= pickerCount.value) return
+  renderedItemLimit.value = Math.min(pickerCount.value, renderedItemLimit.value + PICKER_WINDOW_STEP)
+}
+
+function handleListScroll(event) {
+  if (renderedItemLimit.value >= pickerCount.value) return
+  const el = event?.target
+  if (!el) return
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 240) {
+    expandRenderWindow()
+  }
+}
+
+watch(
+  [
+    () => props.show,
+    () => props.pickerPath,
+    () => props.pickerSource,
+    () => props.pickerMode,
+    () => props.isVersionPickerMode,
+    () => props.versionPickerFileSearch,
+  ],
+  () => {
+    renderedItemLimit.value = PICKER_WINDOW_INITIAL
+    if (listScrollEl.value) listScrollEl.value.scrollTop = 0
+  },
+)
 </script>
 
 <style scoped>
@@ -1103,11 +1191,11 @@ function getFileMetaLine(item) {
   transition: background var(--v-transition-fast), color var(--v-transition-fast);
 }
 
-.fp-list-row:has(> .fp-list-main) {
+.fp-list-row.has-main {
   grid-template-columns: minmax(0, 1fr) auto;
 }
 
-.fp-list-row:not(:has(> .fp-list-main)) {
+.fp-list-row:not(.has-main) {
   padding: 6px 8px;
   cursor: pointer;
 }
@@ -1117,7 +1205,7 @@ function getFileMetaLine(item) {
   background: var(--v-bg-hover);
 }
 
-.fp-list-row:not(:has(> .fp-list-main)):focus-visible {
+.fp-list-row:not(.has-main):focus-visible {
   outline: 2px solid var(--v-control-border-focus);
   outline-offset: -2px;
 }

@@ -15,13 +15,14 @@
       </button>
 
       <div
+        ref="waveformEl"
         class="voice-note__waveform"
         role="slider"
         tabindex="0"
         aria-label="Voice note playback position"
         :aria-valuemin="0"
         :aria-valuemax="Math.round(displayDuration)"
-        :aria-valuenow="Math.round(currentTime)"
+        :aria-valuenow="displaySecond"
         @pointerdown.stop.prevent="startSeeking"
         @pointermove.stop.prevent="moveSeeking"
         @pointerup.stop.prevent="finishSeeking"
@@ -33,7 +34,6 @@
           v-for="(peak, index) in displayPeaks"
           :key="index"
           class="voice-note__bar"
-          :class="{ 'is-played': barProgress(index) <= progress }"
           :style="{ height: `${Math.max(14, peak * 100)}%` }"
         ></span>
       </div>
@@ -42,7 +42,7 @@
       <audio
         ref="audioEl"
         :src="url"
-        preload="metadata"
+        preload="none"
         playsinline
         @loadedmetadata="handleMetadata"
         @timeupdate="handleTimeUpdate"
@@ -95,15 +95,26 @@ const props = defineProps({
 })
 
 const audioEl = ref(null)
+const waveformEl = ref(null)
 const isPlaying = ref(false)
 const isLoading = ref(false)
 const isSeeking = ref(false)
-const currentTime = ref(0)
+const displaySecond = ref(0)
+const hasPlaybackPosition = ref(false)
 const mediaDuration = ref(0)
 const transcriptOpen = ref(false)
+let currentTimeValue = 0
+let lastPlayedBarCount = 0
+let seekContainerRect = null
+let pendingAudioSeekTime = null
+let audioSeekTimer = 0
+let lastAudioSeekAt = 0
+let deferredSeekBeforeLoad = null
 let playIntent = false
 let playbackRequest = 0
 let readyCleanup = null
+
+const AUDIO_SEEK_THROTTLE_MS = 75
 
 const peaks = computed(() => {
   const source = Array.isArray(props.attachment?.peaks) ? props.attachment.peaks : []
@@ -118,14 +129,13 @@ const displayPeaks = computed(() => {
 })
 const storedDuration = computed(() => Math.max(0, Number(props.attachment?.duration) || 0))
 const displayDuration = computed(() => mediaDuration.value || storedDuration.value)
-const progress = computed(() => displayDuration.value > 0 ? currentTime.value / displayDuration.value : 0)
 const transcript = computed(() => props.attachment?.transcription || '')
 const transcriptionStatus = computed(() => props.attachment?.transcription_status || '')
 const isTranscribing = computed(() => ['queued', 'processing'].includes(transcriptionStatus.value))
 const timeLabel = computed(() => {
-  const elapsed = formatDuration(currentTime.value)
+  const elapsed = formatDuration(displaySecond.value)
   const total = formatDuration(displayDuration.value)
-  return props.compact && !currentTime.value ? total : `${elapsed} / ${total}`
+  return props.compact && !hasPlaybackPosition.value ? total : `${elapsed} / ${total}`
 })
 
 function formatDuration(seconds) {
@@ -134,8 +144,87 @@ function formatDuration(seconds) {
   return `${minutes}:${String(total % 60).padStart(2, '0')}`
 }
 
-function barProgress(index) {
-  return (index + 1) / Math.max(1, displayPeaks.value.length)
+function syncWaveformProgress(time = currentTimeValue, { resetAll = false } = {}) {
+  const container = waveformEl.value
+  const duration = displayDuration.value
+  const progress = duration > 0 ? Math.max(0, Math.min(1, time / duration)) : 0
+  if (container) {
+    container.style.setProperty('--voice-progress', `${(progress * 100).toFixed(2)}%`)
+    const bars = container.children
+    const total = bars.length
+    const nextPlayedCount = total > 0 ? Math.floor(progress * total + 1e-6) : 0
+    if (resetAll) {
+      for (let i = 0; i < total; i += 1) {
+        if (i < nextPlayedCount) bars[i].dataset.played = 'true'
+        else delete bars[i].dataset.played
+      }
+    } else if (nextPlayedCount > lastPlayedBarCount) {
+      const start = Math.max(0, lastPlayedBarCount)
+      const end = Math.min(total, nextPlayedCount)
+      for (let i = start; i < end; i += 1) {
+        bars[i].dataset.played = 'true'
+      }
+    } else if (nextPlayedCount < lastPlayedBarCount) {
+      const start = Math.max(0, nextPlayedCount)
+      const end = Math.min(total, lastPlayedBarCount)
+      for (let i = start; i < end; i += 1) {
+        delete bars[i].dataset.played
+      }
+    }
+    lastPlayedBarCount = nextPlayedCount
+  }
+}
+
+function setCurrentTimeDisplay(nextTime) {
+  const safe = Math.max(0, Number(nextTime) || 0)
+  currentTimeValue = safe
+  const nextSec = Math.floor(safe)
+  if (displaySecond.value !== nextSec) displaySecond.value = nextSec
+  const hasPos = safe > 0
+  if (hasPlaybackPosition.value !== hasPos) hasPlaybackPosition.value = hasPos
+  syncWaveformProgress(safe)
+}
+
+function clearPendingAudioSeek() {
+  if (audioSeekTimer) {
+    window.clearTimeout(audioSeekTimer)
+    audioSeekTimer = 0
+  }
+  pendingAudioSeekTime = null
+}
+
+function commitAudioTime(targetTime) {
+  const audio = audioEl.value
+  if (!audio) return
+  if (audio.readyState === 0) {
+    deferredSeekBeforeLoad = targetTime
+    return
+  }
+  deferredSeekBeforeLoad = null
+  try {
+    audio.currentTime = targetTime
+  } catch {}
+}
+
+function scheduleThrottledAudioSeek(targetTime) {
+  const now = performance.now()
+  const elapsed = now - lastAudioSeekAt
+  if (elapsed >= AUDIO_SEEK_THROTTLE_MS) {
+    clearPendingAudioSeek()
+    lastAudioSeekAt = now
+    commitAudioTime(targetTime)
+    return
+  }
+  pendingAudioSeekTime = targetTime
+  if (audioSeekTimer) return
+  audioSeekTimer = window.setTimeout(() => {
+    audioSeekTimer = 0
+    if (pendingAudioSeekTime == null) return
+    const next = pendingAudioSeekTime
+    pendingAudioSeekTime = null
+    lastAudioSeekAt = performance.now()
+    commitAudioTime(next)
+  }, AUDIO_SEEK_THROTTLE_MS - elapsed)
 }
 
 function waitForPlayable(audio, timeoutMs = 6000) {
@@ -208,8 +297,17 @@ function togglePlayback() {
 }
 
 function handleMetadata() {
-  const duration = Number(audioEl.value?.duration)
-  if (Number.isFinite(duration) && duration > 0) mediaDuration.value = duration
+  const audio = audioEl.value
+  const duration = Number(audio?.duration)
+  if (Number.isFinite(duration) && duration > 0) {
+    mediaDuration.value = duration
+    syncWaveformProgress(currentTimeValue)
+  }
+  if (deferredSeekBeforeLoad != null && audio && audio.readyState >= 1) {
+    const target = Math.max(0, Math.min(displayDuration.value || deferredSeekBeforeLoad, deferredSeekBeforeLoad))
+    deferredSeekBeforeLoad = null
+    try { audio.currentTime = target } catch {}
+  }
 }
 
 function handlePlaying() {
@@ -240,30 +338,38 @@ function handlePlaybackError() {
 }
 
 function handleTimeUpdate() {
-  if (!isSeeking.value) currentTime.value = Number(audioEl.value?.currentTime) || 0
+  if (!isSeeking.value) setCurrentTimeDisplay(Number(audioEl.value?.currentTime) || 0)
 }
 
 function handleEnded() {
   playIntent = false
   isPlaying.value = false
   isLoading.value = false
-  currentTime.value = 0
+  deferredSeekBeforeLoad = null
+  setCurrentTimeDisplay(0)
   if (audioEl.value) audioEl.value.currentTime = 0
 }
 
-function seekFromPointer(event) {
-  const target = event.currentTarget
-  const rect = target?.getBoundingClientRect?.()
+function seekFromPointer(event, { immediate = false } = {}) {
+  const rect = seekContainerRect || event.currentTarget?.getBoundingClientRect?.()
   if (!rect?.width || !displayDuration.value) return
   const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
-  currentTime.value = displayDuration.value * fraction
-  if (audioEl.value) audioEl.value.currentTime = currentTime.value
+  const targetTime = displayDuration.value * fraction
+  setCurrentTimeDisplay(targetTime)
+  if (immediate) {
+    clearPendingAudioSeek()
+    lastAudioSeekAt = performance.now()
+    commitAudioTime(targetTime)
+  } else {
+    scheduleThrottledAudioSeek(targetTime)
+  }
 }
 
 function startSeeking(event) {
   isSeeking.value = true
+  seekContainerRect = event.currentTarget?.getBoundingClientRect?.() || null
   event.currentTarget?.setPointerCapture?.(event.pointerId)
-  seekFromPointer(event)
+  seekFromPointer(event, { immediate: true })
 }
 
 function moveSeeking(event) {
@@ -272,25 +378,34 @@ function moveSeeking(event) {
 
 function finishSeeking(event) {
   if (!isSeeking.value) return
-  seekFromPointer(event)
+  seekFromPointer(event, { immediate: true })
   isSeeking.value = false
+  seekContainerRect = null
   event.currentTarget?.releasePointerCapture?.(event.pointerId)
 }
 
 function seekBy(delta) {
-  const next = Math.max(0, Math.min(displayDuration.value, currentTime.value + delta))
-  currentTime.value = next
-  if (audioEl.value) audioEl.value.currentTime = next
+  const next = Math.max(0, Math.min(displayDuration.value, currentTimeValue + delta))
+  setCurrentTimeDisplay(next)
+  commitAudioTime(next)
 }
+
+watch([waveformEl, displayPeaks], () => {
+  syncWaveformProgress(currentTimeValue, { resetAll: true })
+}, { flush: 'post' })
 
 watch(() => props.url, () => {
   playIntent = false
   playbackRequest += 1
   readyCleanup?.()
   readyCleanup = null
+  clearPendingAudioSeek()
+  seekContainerRect = null
+  deferredSeekBeforeLoad = null
   isPlaying.value = false
   isLoading.value = false
-  currentTime.value = 0
+  mediaDuration.value = 0
+  setCurrentTimeDisplay(0)
 })
 
 onBeforeUnmount(() => {
@@ -298,6 +413,8 @@ onBeforeUnmount(() => {
   playbackRequest += 1
   readyCleanup?.()
   readyCleanup = null
+  clearPendingAudioSeek()
+  seekContainerRect = null
   audioEl.value?.pause?.()
 })
 </script>
@@ -394,7 +511,7 @@ onBeforeUnmount(() => {
   transition: background var(--v-duration-fast) var(--v-ease-emphasized);
 }
 
-.voice-note__bar.is-played {
+.voice-note__bar[data-played="true"] {
   background: var(--v-accent);
 }
 

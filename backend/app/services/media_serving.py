@@ -3,18 +3,23 @@ from __future__ import annotations
 import mimetypes
 import time
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
-from uuid import uuid4
 
 from fastapi import HTTPException
-from fastapi.responses import FileResponse, Response, StreamingResponse
-from PIL import Image, ImageOps
+from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.services.hls_streaming import get_hls_asset_response, get_hls_manifest_response, get_hls_status, get_hls_thumbnail_source
-from app.services.media import THUMBNAIL_WIDTH, build_thumbnail_response, thumbnail_placeholder_response
+from app.services.media import (
+    THUMBNAIL_WIDTH,
+    build_thumbnail_response,
+    cached_file_response,
+    cached_image_media_type,
+    save_resized_webp_bytes,
+    thumbnail_placeholder_response,
+)
 from app.services.media_resolution import generated_thumbnail_cache_path_for_identity
 from app.services.scrub_sprites import scrub_sprite_response
 from app.services.streaming import stream_file_response
@@ -22,10 +27,9 @@ from app.services.upload_payloads import read_bounded_upload, require_valid_imag
 from app.services.download_audit import create_download_event
 from app.services.zip_utils import build_zip_entries
 
-ResolvedObjectPayload = tuple[Path | None, str, dict[str, Any]]
+ResolvedObjectPayload = tuple[Path | None, str, dict[str, Any] | None]
 ResolveObjectPayload = Callable[[], ResolvedObjectPayload]
 MAX_CUSTOM_THUMBNAIL_BYTES = 20 * 1024 * 1024
-RANGE_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -97,67 +101,17 @@ def media_target_from_resolved(resolved) -> AuthorizedMediaTarget:
     )
 
 
-def _range_file_response(full_path: Path, range_header: str):
-    size = full_path.stat().st_size
-    value = str(range_header or '').strip()
-    if size <= 0 or not value.lower().startswith('bytes=') or ',' in value:
-        return Response(status_code=416, headers={'Content-Range': f'bytes */{size}', 'Accept-Ranges': 'bytes'})
-    start_text, separator, end_text = value[6:].partition('-')
-    if not separator:
-        return Response(status_code=416, headers={'Content-Range': f'bytes */{size}', 'Accept-Ranges': 'bytes'})
-    try:
-        if start_text:
-            start = int(start_text)
-            end = min(size - 1, int(end_text)) if end_text else size - 1
-        else:
-            suffix_length = int(end_text)
-            if suffix_length <= 0:
-                raise ValueError
-            start = max(0, size - suffix_length)
-            end = size - 1
-    except (TypeError, ValueError):
-        return Response(status_code=416, headers={'Content-Range': f'bytes */{size}', 'Accept-Ranges': 'bytes'})
-    if start < 0 or start >= size or end < start:
-        return Response(status_code=416, headers={'Content-Range': f'bytes */{size}', 'Accept-Ranges': 'bytes'})
-
-    length = end - start + 1
-
-    def iter_range():
-        remaining = length
-        with full_path.open('rb') as source:
-            source.seek(start)
-            while remaining > 0:
-                chunk = source.read(min(RANGE_STREAM_CHUNK_BYTES, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
-
-    media_type = mimetypes.guess_type(full_path.name)[0] or 'application/octet-stream'
-    return StreamingResponse(
-        iter_range(),
-        status_code=206,
-        media_type=media_type,
-        headers={
-            'Accept-Ranges': 'bytes',
-            'Content-Range': f'bytes {start}-{end}/{size}',
-            'Content-Length': str(length),
-        },
-    )
-
-
-def serve_file(target: AuthorizedMediaTarget, db: Session, *, not_found_detail: str = 'File not found', range_header: str | None = None, enable_ranges: bool = False):
+def serve_file(target: AuthorizedMediaTarget, db: Session, *, request=None, not_found_detail: str = 'File not found', range_header: str | None = None, enable_ranges: bool = False, media_type: str | None = None):
     _require_existing_file(target.full_path, detail=not_found_detail)
     if enable_ranges:
-        if range_header:
-            return _range_file_response(target.full_path, range_header)
-        media_type = mimetypes.guess_type(target.full_path.name)[0] or 'application/octet-stream'
-        return FileResponse(
+        resolved = media_type or mimetypes.guess_type(target.full_path.name)[0] or 'application/octet-stream'
+        return cached_file_response(
             target.full_path,
-            media_type=media_type,
+            request=request,
+            media_type=resolved,
             headers={'Accept-Ranges': 'bytes'},
         )
-    response = stream_file_response(target.full_path, target.cache_identity or str(target.full_path), db)
+    response = stream_file_response(target.full_path, target.cache_identity or str(target.full_path), db, media_type=media_type, request=request)
     return response
 
 
@@ -174,18 +128,20 @@ def serve_hls_manifest(target: AuthorizedMediaTarget, db: Session, *, build_asse
     )
 
 
-def serve_hls_asset(target: AuthorizedMediaTarget, *, asset_path: str, build_asset_url: Callable[[str], str], hls_generation: str | None = None):
+def serve_hls_asset(target: AuthorizedMediaTarget, *, asset_path: str, build_asset_url: Callable[[str], str], hls_generation: str | None = None, request=None):
     return get_hls_asset_response(
         job_key=target.cache_identity or str(target.full_path),
         asset_path=asset_path,
         build_asset_url=build_asset_url,
         hls_generation=hls_generation,
+        request=request,
     )
 
 
 def serve_thumbnail(
     target: AuthorizedMediaTarget,
     *,
+    request=None,
     thumb_path: Path | None = None,
     cached_only: bool = False,
     purge_empty_cache: bool = False,
@@ -197,24 +153,32 @@ def serve_thumbnail(
 ):
     identity = target.cache_identity or str(target.full_path)
     resolved_thumb_path = thumb_path or generated_thumbnail_cache_path_for_identity(identity)
-    preferred_source = preferred_video_source
-    if preferred_source is None and target.cache_identity:
-        preferred_source = get_hls_thumbnail_source(target.cache_identity)
+    has_cached_thumb = False
+    try:
+        has_cached_thumb = resolved_thumb_path.exists() and resolved_thumb_path.stat().st_size > 0
+    except OSError:
+        has_cached_thumb = False
 
     if not target.full_path or not target.full_path.exists():
-        if allow_cached_without_source and resolved_thumb_path.exists() and resolved_thumb_path.stat().st_size > 0:
-            return FileResponse(
+        if allow_cached_without_source and has_cached_thumb:
+            return cached_file_response(
                 resolved_thumb_path,
-                media_type='image/jpeg',
+                request=request,
+                media_type=cached_image_media_type(resolved_thumb_path),
                 headers={'Cache-Control': 'private, max-age=31536000, immutable'},
             )
         if placeholder_on_missing:
             return thumbnail_placeholder_response()
         raise HTTPException(status_code=404, detail=not_found_detail)
 
+    preferred_source = preferred_video_source
+    if preferred_source is None and not has_cached_thumb and target.cache_identity:
+        preferred_source = get_hls_thumbnail_source(target.cache_identity)
+
     return build_thumbnail_response(
         target.full_path,
         resolved_thumb_path,
+        request=request,
         purge_empty_cache=purge_empty_cache,
         preferred_video_source=preferred_source,
         queue_missing=not cached_only,
@@ -255,10 +219,10 @@ def get_object_file_info(resolve_payload: ResolveObjectPayload):
     return payload
 
 
-def stream_object_file(resolve_payload: ResolveObjectPayload, db: Session, *, not_found_detail: str):
+def stream_object_file(resolve_payload: ResolveObjectPayload, db: Session, *, not_found_detail: str, request=None):
     full_path, cache_key, _payload = resolve_payload()
     _require_existing_file(full_path, detail=not_found_detail)
-    return stream_file_response(full_path, cache_key, db)
+    return stream_file_response(full_path, cache_key, db, request=request)
 
 
 def get_object_hls_status(resolve_payload: ResolveObjectPayload, db: Session, *, retry: bool = False):
@@ -276,27 +240,29 @@ def get_object_hls_manifest(resolve_payload: ResolveObjectPayload, db: Session, 
     )
 
 
-def get_object_hls_asset(resolve_payload: ResolveObjectPayload, *, asset_path: str, build_asset_url: Callable[[str], str], hls_generation: str | None = None):
+def get_object_hls_asset(resolve_payload: ResolveObjectPayload, *, asset_path: str, build_asset_url: Callable[[str], str], hls_generation: str | None = None, request=None):
     _full_path, cache_key, _payload = resolve_payload()
     return get_hls_asset_response(
         job_key=cache_key,
         asset_path=asset_path,
         build_asset_url=build_asset_url,
         hls_generation=hls_generation,
+        request=request,
     )
 
 
-def get_object_scrub_sprite(resolve_payload: ResolveObjectPayload, db: Session):
+def get_object_scrub_sprite(resolve_payload: ResolveObjectPayload, db: Session, *, request=None):
     full_path, cache_key, _payload = resolve_payload()
     db.close()
-    return scrub_sprite_response(full_path, cache_key)
+    return scrub_sprite_response(full_path, cache_key, request=request)
 
 
-def get_object_thumbnail(resolve_payload: ResolveObjectPayload, db: Session, *, not_found_detail: str, queue_missing: bool = True):
+def get_object_thumbnail(resolve_payload: ResolveObjectPayload, db: Session, *, not_found_detail: str, queue_missing: bool = True, request=None):
     full_path, cache_key, _payload = resolve_payload()
     db.close()
     return serve_thumbnail(
         media_target(full_path, cache_key),
+        request=request,
         cached_only=not queue_missing,
         not_found_detail=not_found_detail,
         placeholder_on_missing=True,
@@ -305,15 +271,19 @@ def get_object_thumbnail(resolve_payload: ResolveObjectPayload, db: Session, *, 
 
 
 async def set_object_thumbnail(resolve_payload: ResolveObjectPayload, *, file, not_found_detail: str):
-    full_path, cache_key, _payload = resolve_payload()
-    require_thumbnail_target(full_path, cache_key, not_found_detail=not_found_detail)
+    def _resolve():
+        full_path, cache_key, _payload = resolve_payload()
+        require_thumbnail_target(full_path, cache_key, not_found_detail=not_found_detail)
+        return cache_key
+
+    cache_key = await run_in_threadpool(_resolve)
     contents = await read_bounded_upload(
         file,
         max_bytes=MAX_CUSTOM_THUMBNAIL_BYTES,
         empty_detail='Thumbnail image is empty',
         too_large_detail='Thumbnail image is too large',
     )
-    return save_object_thumbnail(cache_key, contents)
+    return await run_in_threadpool(save_object_thumbnail, cache_key, contents)
 
 
 def require_thumbnail_target(full_path: Path | None, cache_key: str | None, *, not_found_detail: str) -> None:
@@ -325,30 +295,8 @@ def require_thumbnail_target(full_path: Path | None, cache_key: str | None, *, n
 def save_object_thumbnail(cache_key: str, contents: bytes) -> dict:
     """Store an image as the custom thumbnail of a media object."""
     require_valid_image(contents, detail='Thumbnail image is invalid')
-    image = Image.open(BytesIO(contents))
-    image = ImageOps.exif_transpose(image)
-
-    if image.mode in {'RGBA', 'LA'} or 'transparency' in image.info:
-        image = image.convert('RGBA')
-        background = Image.new('RGBA', image.size, (0, 0, 0, 255))
-        background.alpha_composite(image)
-        image = background.convert('RGB')
-    else:
-        image = image.convert('RGB')
-
-    max_height = max(320, THUMBNAIL_WIDTH * 4)
-    image.thumbnail((THUMBNAIL_WIDTH, max_height), Image.Resampling.LANCZOS)
-
     thumb_path = generated_thumbnail_cache_path_for_identity(cache_key)
-    thumb_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = thumb_path.with_name(f'{thumb_path.name}.{uuid4().hex}.tmp')
-    try:
-        image.save(temp_path, format='JPEG', quality=90, optimize=True, progressive=True)
-        temp_path.replace(thumb_path)
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
-
+    save_resized_webp_bytes(contents, thumb_path, max_width=THUMBNAIL_WIDTH, quality=82, flatten_alpha=True)
     return {
         'status': 'success',
         'thumbnail_url_cache_bust': int(time.time() * 1000),

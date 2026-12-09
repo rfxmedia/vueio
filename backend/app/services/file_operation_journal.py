@@ -60,16 +60,6 @@ def fail_file_operation(db: Session, operation: FileOperationJournal, exc: BaseE
     db.commit()
 
 
-def requeue_file_operation(db: Session, operation: FileOperationJournal, reason: str | None = None) -> None:
-    if operation.status != MANUAL_REVIEW_STATUS:
-        raise RuntimeError('Only manual-review file operations can be requeued')
-    operation.status = 'pending'
-    operation.error_text = reason
-    operation.updated_at = time.time()
-    db.add(operation)
-    db.commit()
-
-
 def cancel_file_operation(db: Session, operation: FileOperationJournal, reason: str) -> None:
     operation.status = 'cancelled'
     operation.error_text = reason

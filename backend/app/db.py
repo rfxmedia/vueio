@@ -29,6 +29,8 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
     cursor.execute('PRAGMA synchronous=NORMAL')
     cursor.execute('PRAGMA cache_size=-64000')
     cursor.execute('PRAGMA temp_store=MEMORY')
+    cursor.execute('PRAGMA busy_timeout=15000')
+    cursor.execute('PRAGMA mmap_size=268435456')
     cursor.close()
 
 
@@ -39,7 +41,13 @@ def _is_sqlite_url(database_url: str) -> bool:
 def _engine_kwargs_for_url(database_url: str) -> dict:
     if _is_sqlite_url(database_url):
         return {'connect_args': {'check_same_thread': False}}
-    return {}
+    return {
+        'pool_size': 20,
+        'max_overflow': 20,
+        'pool_pre_ping': True,
+        'pool_recycle': 1800,
+        'pool_timeout': 30,
+    }
 
 
 def _create_database_engine(database_url: str):
@@ -50,7 +58,7 @@ def _create_database_engine(database_url: str):
 
 
 engine = _create_database_engine(settings.database_url)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, expire_on_commit=False, bind=engine)
 
 
 POSTGRES_BASELINE_REVISION = '20260329_0001'
@@ -211,7 +219,7 @@ POSTGRES_ADOPTION_STEPS: tuple[dict[str, object], ...] = (
         'revision': '20260713_0011',
         'stamp_before': '20260713_0010',
         'columns': {},
-        'indexes': _canonical_adoption_indexes(),
+        'indexes': _canonical_adoption_indexes,
         'owned_tables': {
             'alembic_0011_index_ownership': {
                 'id', 'migration_revision', 'action', 'object_name', 'table_name',
@@ -503,7 +511,10 @@ def _select_postgres_adoption_revision(inspector) -> str:
                 return str(step['stamp_before'])
             if not set(required_columns).issubset(_postgres_table_columns(inspector, table_name)):
                 return str(step['stamp_before'])
-        for table_name, required_indexes in (step.get('indexes') or {}).items():
+        step_indexes = step.get('indexes') or {}
+        if callable(step_indexes):
+            step_indexes = step_indexes()
+        for table_name, required_indexes in step_indexes.items():
             if table_name in tables and not set(required_indexes).issubset(_postgres_index_names(inspector, table_name)):
                 return str(step['stamp_before'])
     return 'head'

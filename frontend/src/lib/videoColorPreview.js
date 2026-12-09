@@ -93,6 +93,8 @@ export function createVideoColorPreviewRenderer(canvas) {
     gl.deleteShader(vertexShader)
     gl.deleteShader(fragmentShader)
     uploadedLut = null
+    uploadedVideoWidth = 0
+    uploadedVideoHeight = 0
   }
 
   try {
@@ -171,13 +173,20 @@ export function createVideoColorPreviewRenderer(canvas) {
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D, videoTexture)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-    if (isImage || uploadedVideoWidth !== sourceWidth || uploadedVideoHeight !== sourceHeight) {
+    const dimensionsUnchanged = !isImage
+      && uploadedVideoWidth === sourceWidth
+      && uploadedVideoHeight === sourceHeight
+      && sourceWidth > 0
+      && sourceHeight > 0
+    if (dimensionsUnchanged) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source)
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
       if (gl.getError() !== gl.NO_ERROR) throw new Error('Could not render this media with the LUT on this device')
       uploadedVideoWidth = sourceWidth
       uploadedVideoHeight = sourceHeight
     }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     return true
   }
   return Object.freeze({ render, destroy })

@@ -56,7 +56,7 @@
           >
             <div
               v-if="showActiveGroups"
-              :ref="el => bindActiveHeading(vGroup.group.key, vGroup.groupIndex, el)"
+              :ref="getActiveHeadingRef(vGroup.group.key, vGroup.groupIndex)"
               class="tracker-shot-group-heading v-section-label v-section-label--ruled"
               :class="{ 'has-actions': canReorderTagGroup(vGroup.group) }"
             >
@@ -99,7 +99,7 @@
               <TrackerRowCard
                 v-for="entry in vGroup.renderedEntries"
                 :key="getActiveItemKey(entry.item)"
-                :ref="el => bindActiveCard(entry.item, el)"
+                :ref="getActiveCardRef(entry.item)"
                 :class="{ 'is-virtual-pinned-offscreen': entry.pinnedOffscreen }"
                 :can-reorder-shots="canReorderShots"
                 :is-drag-over="dragOverIndex === entry.item.index"
@@ -233,7 +233,7 @@
             >
               <div
                 v-if="showArchivedGroups"
-                :ref="el => bindArchivedHeading(vGroup.group.key, vGroup.groupIndex, el)"
+                :ref="getArchivedHeadingRef(vGroup.group.key, vGroup.groupIndex)"
                 class="tracker-shot-group-heading v-section-label v-section-label--ruled"
                 :class="{ 'has-actions': canReorderTagGroup(vGroup.group) }"
               >
@@ -276,7 +276,7 @@
                 <TrackerRowCard
                   v-for="entry in vGroup.renderedEntries"
                   :key="getArchivedItemKey(entry.item)"
-                  :ref="el => bindArchivedCard(entry.item, el)"
+                  :ref="getArchivedCardRef(entry.item)"
                   :can-reorder-shots="false"
                   :is-drag-over="false"
                   :index="entry.item.index"
@@ -477,8 +477,8 @@ const {
   isVirtualized: activeVirtualized,
   gridColumns: activeGridColumns,
   virtualGroups: activeVirtualGroups,
-  bindCardElement: bindActiveCard,
-  bindHeadingElement: bindActiveHeading,
+  getCardRefBinder: getActiveCardRef,
+  getHeadingRefBinder: getActiveHeadingRef,
   scrollToItem: scrollToActiveItem,
 } = useTrackerVirtualList({
   containerRef: activeGroupsContainerRef,
@@ -496,8 +496,8 @@ const {
   isVirtualized: archivedVirtualized,
   gridColumns: archivedGridColumns,
   virtualGroups: archivedVirtualGroups,
-  bindCardElement: bindArchivedCard,
-  bindHeadingElement: bindArchivedHeading,
+  getCardRefBinder: getArchivedCardRef,
+  getHeadingRefBinder: getArchivedHeadingRef,
   scrollToItem: scrollToArchivedItem,
 } = useTrackerVirtualList({
   containerRef: archivedGroupsContainerRef,

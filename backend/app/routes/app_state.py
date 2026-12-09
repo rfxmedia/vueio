@@ -4,6 +4,7 @@ import time
 
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db import SessionLocal, get_db
@@ -20,7 +21,7 @@ from app.services.horizons.extras import summarize_version_extras
 from app.services.horizons.projects import list_visible_horizon_projects
 from app.services.horizons.team import _horizon_shot_assignment_clause, _subject_candidates_for_user
 from app.services.recently_viewed import exclude_deleted_project_recently_viewed
-from app.services.search_index import filter_search_index_for_user, get_search_index
+from app.services.search_index import get_search_index, search_index_for_user
 from app.services.user_access import has_app_access
 
 router = APIRouter(tags=['app-state'])
@@ -87,18 +88,31 @@ def get_home_assigned_edits(
     shot_ids = [shot.id for shot, _tracker, _project in rows]
     latest_version_ids: dict[str, str] = {}
     if shot_ids:
-        versions = (
-            db.query(HorizonShotVersion)
-            .filter(HorizonShotVersion.shot_id.in_(shot_ids))
-            .order_by(
-                HorizonShotVersion.updated_at.desc(),
-                HorizonShotVersion.created_at.desc(),
-                HorizonShotVersion.id.asc(),
+        chunk_size = 500
+        for start in range(0, len(shot_ids), chunk_size):
+            chunk = shot_ids[start:start + chunk_size]
+            ranked = (
+                db.query(
+                    HorizonShotVersion.shot_id.label('shot_id'),
+                    HorizonShotVersion.id.label('version_id'),
+                    func.row_number().over(
+                        partition_by=HorizonShotVersion.shot_id,
+                        order_by=(
+                            HorizonShotVersion.updated_at.desc(),
+                            HorizonShotVersion.created_at.desc(),
+                            HorizonShotVersion.id.asc(),
+                        ),
+                    ).label('rank'),
+                )
+                .filter(HorizonShotVersion.shot_id.in_(chunk))
+                .subquery()
             )
-            .all()
-        )
-        for version in versions:
-            latest_version_ids.setdefault(version.shot_id, version.id)
+            for shot_id, version_id in (
+                db.query(ranked.c.shot_id, ranked.c.version_id)
+                .filter(ranked.c.rank == 1)
+                .all()
+            ):
+                latest_version_ids[shot_id] = version_id
 
     extras = summarize_version_extras(db, {version_id: shot_id for shot_id, version_id in latest_version_ids.items()})
     grouped: dict[str, dict] = {}
@@ -245,27 +259,6 @@ def search_everything(q: str = Query(description='Part of a name, at least 2 cha
 
     db = SessionLocal()
     try:
-        index = filter_search_index_for_user(get_search_index(), user, db)
+        return search_index_for_user(get_search_index(), query, user, db, limit=10)
     finally:
         db.close()
-    results = {'projects': [], 'trackers': [], 'files': []}
-
-    for project_id, title, status, title_lc in index['projects']:
-        if query in title_lc:
-            results['projects'].append({'id': project_id, 'title': title, 'status': status})
-            if len(results['projects']) >= 10:
-                break
-
-    for project_id, project_title, tracker_name, tracker_name_lc in index['trackers']:
-        if query in tracker_name_lc:
-            results['trackers'].append({'id': f'{project_id}_{tracker_name}', 'name': tracker_name, 'projectId': project_id, 'projectTitle': project_title})
-            if len(results['trackers']) >= 10:
-                break
-
-    for filename_lc, filename, rel_path, folder in index['files']:
-        if query in filename_lc:
-            results['files'].append({'path': rel_path, 'name': filename, 'folder': folder})
-            if len(results['files']) >= 10:
-                break
-
-    return results

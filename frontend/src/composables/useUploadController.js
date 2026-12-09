@@ -59,7 +59,9 @@ export function useUploadController({
       return data
     },
     getSessionRequest: async (sessionId) => {
-      const { data } = await api.get(sessionEndpoint(sessionId))
+      const { data } = await api.get(sessionEndpoint(sessionId), {
+        skipConnectionRecovery: true,
+      })
       return data
     },
     sendChunkRequest: async ({ sessionId, itemId, offset, chunk, signal, onProgress }) => {
@@ -68,6 +70,8 @@ export function useUploadController({
         chunk,
         {
           signal,
+          timeout: 120000,
+          skipConnectionRecovery: true,
           headers: {
             'Content-Type': 'application/offset+octet-stream',
             'Upload-Offset': offset,

@@ -100,10 +100,10 @@ v-model.number="wipePercent" type="range" min="0" max="100" class="media-compare
 
     <footer v-if="family === 'video'" class="media-viewer-toolbar media-compare-controls">
       <div class="timeline-row">
-        <div class="timeline media-compare-timeline" :class="{ 'is-scrubbing': scrubbing }">
+        <div ref="compareTimelineEl" class="timeline media-compare-timeline" :class="{ 'is-scrubbing': scrubbing }">
           <div class="timeline-bg" />
           <div class="timeline-progress" :style="{ transform: `translateY(-50%) scaleX(${timelineFraction})` }" />
-          <div class="timeline-handle" :style="{ left: `${timelineFraction * 100}%` }" />
+          <div class="timeline-handle" :style="{ transform: `translate3d(calc(${timelineFraction * compareTimelineWidth}px - 50%), -50%, 0)` }" />
           <input
 type="range" :min="firstFrame" :max="lastFrame" step="1" :value="requestedFrame" :disabled="!ready"
             class="media-compare-seek" :aria-label="exportOpen ? 'Export preview timeline' : 'Compare timeline'" :aria-valuetext="`Frame ${requestedFrame - firstFrame + 1} of ${lastFrame - firstFrame + 1}`"
@@ -169,11 +169,11 @@ const props = defineProps({
 })
 defineEmits(['exit', 'update:mode', 'update-primary-version', 'update-secondary-version'])
 
-const video = ref(null), canvas = ref(null), stage = ref(null)
+const video = ref(null), canvas = ref(null), stage = ref(null), compareTimelineEl = ref(null)
 const ready = ref(false), playing = ref(false), buffering = ref(false), error = ref('')
 const state = ref('loading'), progress = ref(0), info = ref({ fps: 24, frame_count: 0, end_frames: [] })
 const frame = ref(0), requestedFrame = ref(0), wipePercent = ref(50), loopEnabled = ref(true), muted = ref(true)
-const scrubbing = ref(false), compact = ref(false), stageWidth = ref(0), stageHeight = ref(0)
+const scrubbing = ref(false), compact = ref(false), stageWidth = ref(0), stageHeight = ref(0), compareTimelineWidth = ref(0)
 const exportOpen = ref(false), exportBusy = ref(false), exportPreview = shallowRef(null), exportTrigger = ref(null)
 let previousFrame = 0
 const labels = computed(() => [props.primaryLabel, props.secondaryLabel])
@@ -206,7 +206,8 @@ const lastFrame = computed(() => Math.max(0, (exportOpen.value && exportPreview.
 const timelineFraction = computed(() => requestedFrame.value / Math.max(1, lastFrame.value))
 const wipeWidth = computed(() => family.value === 'video' ? Math.min(stageWidth.value, stageHeight.value * 16 / 9) : stageWidth.value)
 const wipeLeft = computed(() => (stageWidth.value - wipeWidth.value) / 2 + wipeWidth.value * wipePercent.value / 100)
-let generation = 0, controller, pollTimer, frameCallback = 0, paintRaf = 0, seekRaf = 0, freezeRaf = 0, observer, resume = false
+const MAX_COMPARE_POLL_ATTEMPTS = 180
+let generation = 0, controller, pollTimer = 0, resumePollFn = null, frameCallback = 0, paintRaf = 0, seekRaf = 0, freezeRaf = 0, wipeRaf = 0, observer, resume = false
 
 function stopFrames() {
   if (frameCallback && video.value?.cancelVideoFrameCallback) video.value.cancelVideoFrameCallback(frameCallback)
@@ -359,12 +360,32 @@ function startWipe(event) {
   if (!width) return
   const left = bounds.left + (element.clientLeft + (stageWidth.value - wipeWidth.value) / 2) * scale
   element.setPointerCapture(event.pointerId)
-  const move = e => {
-    wipePercent.value = Math.max(0, Math.min(100, (e.clientX - left) / width * 100))
+  let pendingClientX = null
+  const applyWipe = (clientX) => {
+    wipePercent.value = Math.max(0, Math.min(100, (clientX - left) / width * 100))
+  }
+  const flushWipe = () => {
+    wipeRaf = 0
+    if (pendingClientX == null) return
+    const clientX = pendingClientX
+    pendingClientX = null
+    applyWipe(clientX)
+  }
+  const move = (e) => {
+    pendingClientX = e.clientX
+    if (!wipeRaf) wipeRaf = requestAnimationFrame(flushWipe)
   }
   element.onpointermove = move
-  element.onlostpointercapture = () => { element.onpointermove = null; element.onlostpointercapture = null }
-  move(event)
+  element.onlostpointercapture = () => {
+    if (wipeRaf) {
+      cancelAnimationFrame(wipeRaf)
+      wipeRaf = 0
+    }
+    flushWipe()
+    element.onpointermove = null
+    element.onlostpointercapture = null
+  }
+  applyWipe(event.clientX)
 }
 function keydown(event) {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !ready.value || family.value !== 'video') return
@@ -408,7 +429,7 @@ function updateExportPreview(value) {
 async function loadPair(retry = false) {
   const current = ++generation
   exportOpen.value = false; exportPreview.value = null; exportBusy.value = false
-  clearTimeout(pollTimer); controller?.abort(); stopFrames(); pause()
+  clearTimeout(pollTimer); pollTimer = 0; resumePollFn = null; controller?.abort(); stopFrames(); pause()
   ready.value = false; error.value = ''; state.value = 'loading'; buffering.value = false
   frame.value = requestedFrame.value = 0; progress.value = 0; scrubbing.value = false
   info.value = { fps: 24, frame_count: 0, end_frames: [] }
@@ -420,9 +441,42 @@ async function loadPair(retry = false) {
   controller = new AbortController()
   const signal = controller.signal
   let polls = 0
+  const scheduleNextPoll = () => {
+    if (current !== generation || signal.aborted) return
+    if (polls >= MAX_COMPARE_POLL_ATTEMPTS) {
+      error.value = 'Preparing this comparison is taking too long. Try again.'
+      return
+    }
+    if (document.hidden) {
+      resumePollFn = () => {
+        if (current !== generation || signal.aborted) return
+        resumePollFn = null
+        void poll()
+      }
+      return
+    }
+    pollTimer = setTimeout(() => {
+      pollTimer = 0
+      void poll()
+    }, previewPollDelay(polls++))
+  }
   const poll = async () => {
+    if (current !== generation || signal.aborted) return
+    if (document.hidden) {
+      resumePollFn = () => {
+        if (current !== generation || signal.aborted) return
+        resumePollFn = null
+        void poll()
+      }
+      return
+    }
     try {
-      const response = await api.request({ url: `${url}/status`, method: retry && polls === 0 ? 'POST' : 'GET', signal })
+      const response = await api.request({
+        url: `${url}/status`,
+        method: retry && polls === 0 ? 'POST' : 'GET',
+        signal,
+        skipConnectionRecovery: true,
+      })
       if (current !== generation) return
       const data = response.data
       info.value = data; state.value = data.status; progress.value = data.progress || 0
@@ -432,7 +486,7 @@ async function loadPair(retry = false) {
         video.value.load()
         return
       }
-      pollTimer = setTimeout(poll, previewPollDelay(polls++))
+      scheduleNextPoll()
     } catch (exception) {
       if (current === generation && !signal.aborted) {
         const status = exception.response?.status
@@ -449,9 +503,39 @@ async function loadPair(retry = false) {
 }
 
 function visibilityChanged() {
-  if (document.hidden) { pause(); stopFrames() }
-  else paint()
+  if (document.hidden) {
+    pause()
+    stopFrames()
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = 0
+      if (!ready.value && !error.value && family.value === 'video') {
+        const currentGen = generation
+        resumePollFn = () => {
+          if (currentGen !== generation) return
+          resumePollFn = null
+          void loadPair(false)
+        }
+      }
+    }
+  } else {
+    paint()
+    if (resumePollFn) resumePollFn()
+  }
 }
+watch(compareTimelineEl, (el, _prev, onCleanup) => {
+  if (!el) {
+    compareTimelineWidth.value = 0
+    return
+  }
+  compareTimelineWidth.value = el.clientWidth || 0
+  if (typeof ResizeObserver === 'undefined') return
+  const timelineObserver = new ResizeObserver(([entry]) => {
+    compareTimelineWidth.value = entry.contentRect.width
+  })
+  timelineObserver.observe(el)
+  onCleanup(() => timelineObserver.disconnect())
+})
 watch([pairUrl, family, imageUrls], () => { void loadPair() })
 watch([() => props.mode, wipePercent, stacked], requestPaint)
 onMounted(() => {
@@ -469,7 +553,12 @@ onMounted(() => {
   void loadPair()
 })
 onBeforeUnmount(() => {
-  generation++; controller?.abort(); clearTimeout(pollTimer); stopFrames(); pause(); observer?.disconnect()
+  generation++; controller?.abort(); clearTimeout(pollTimer); pollTimer = 0; resumePollFn = null
+  if (wipeRaf) { cancelAnimationFrame(wipeRaf); wipeRaf = 0 }
+  if (stage.value) { stage.value.onpointermove = null; stage.value.onlostpointercapture = null }
+  stopFrames(); pause(); observer?.disconnect()
+  if (overlayCanvas) { overlayCanvas.width = 0; overlayCanvas.height = 0; overlayCanvas = null }
+  if (canvas.value) { canvas.value.width = 0; canvas.value.height = 0 }
   if (video.value) { video.value.removeAttribute('src'); video.value.load() }
   window.removeEventListener('keydown', keydown)
   window.removeEventListener('pointerup', endScrub)

@@ -1,10 +1,13 @@
-import { computed, ref, watch } from 'vue'
-import api, { buildShareCredentialQuery } from '../lib/api'
+import { computed, getCurrentScope, onScopeDispose, ref, watch } from 'vue'
+import api, { buildShareCredentialQuery, isCanceledRequest } from '../lib/api'
 import { appendCanonicalMediaRefs, getCanonicalMediaRefs, getMediaKind, hasCanonicalObjectRefs, normalizeMediaEntity, usesGeneratedImagePreview } from '../lib/mediaEntity'
 import { useDocumentVisible } from './useDocumentVisible'
 
 const STREAM_PREPARING_OVERLAY_DELAY_MS = 650
 const PREVIEW_POLL_DELAYS_MS = [1000, 1000, 1000, 2000, 3000, 5000]
+const MAX_STREAM_POLL_ATTEMPTS = 180
+const MAX_STREAM_POLL_ERRORS = 6
+const MAX_COMPLETED_STREAM_URLS = 250
 
 export function previewPollDelay(attempt) {
   return PREVIEW_POLL_DELAYS_MS[Math.min(attempt, PREVIEW_POLL_DELAYS_MS.length - 1)]
@@ -224,7 +227,7 @@ export function useViewerMediaCore(ctx) {
     return `/api/horizons/projects/${projectId}/thumbnail/resolved${buildViewerQuery(params, { includeShareId: true })}`
   }
 
-  const projectHeaderThumbnailRefreshToken = ref(Date.now())
+  const projectHeaderThumbnailRefreshToken = ref(0)
 
   function bumpProjectHeaderThumbnailRefresh() {
     projectHeaderThumbnailRefreshToken.value = Date.now()
@@ -234,14 +237,14 @@ export function useViewerMediaCore(ctx) {
     const projectId = ctx.currentProject.value?.id
     const thumbnailPath = ctx.currentProject.value?.thumbnail_path
     if (!projectId) return ''
-    return getProjectThumbnailUrl(projectId, thumbnailPath, projectHeaderThumbnailRefreshToken.value)
+    return getProjectThumbnailUrl(projectId, thumbnailPath, projectHeaderThumbnailRefreshToken.value || null)
   })
 
   const currentProjectDeliveryThumbnailUrl = computed(() => {
     const projectId = ctx.currentProject.value?.id
     const thumbnailPath = ctx.currentProject.value?.thumbnail_path
     if (!projectId || !thumbnailPath) return ''
-    return getProjectThumbnailUrl(projectId, thumbnailPath, projectHeaderThumbnailRefreshToken.value, { variant: 'delivery' })
+    return getProjectThumbnailUrl(projectId, thumbnailPath, projectHeaderThumbnailRefreshToken.value || null, { variant: 'delivery' })
   })
 
   function getProjectFileThumbnailUrl(mediaInput, options = {}) {
@@ -344,10 +347,20 @@ export function useViewerMediaCore(ctx) {
   const showStreamPreparingOverlay = ref(false)
   const streamProgress = ref(0)
   let streamPollTimer = null
+  let streamPollController = null
   let streamPollAttempt = 0
+  let streamPollErrorCount = 0
   let activeStreamStatusUrl = ''
   const completedStreamStatusUrls = new Set()
   let streamOverlayDelayTimer = null
+
+  function markCompletedStreamStatusUrl(statusUrl) {
+    completedStreamStatusUrls.delete(statusUrl)
+    completedStreamStatusUrls.add(statusUrl)
+    while (completedStreamStatusUrls.size > MAX_COMPLETED_STREAM_URLS) {
+      completedStreamStatusUrls.delete(completedStreamStatusUrls.values().next().value)
+    }
+  }
 
   function clearStreamOverlayDelay() {
     if (!streamOverlayDelayTimer) return
@@ -366,9 +379,19 @@ export function useViewerMediaCore(ctx) {
     }, STREAM_PREPARING_OVERLAY_DELAY_MS)
   }
 
+  function abortStreamPollRequest() {
+    if (!streamPollController) return
+    streamPollController.abort()
+    streamPollController = null
+  }
+
   function clearStreamPolling({ resetActiveUrl = true, resetBackoff = true } = {}) {
+    abortStreamPollRequest()
     if (resetActiveUrl) activeStreamStatusUrl = ''
-    if (resetBackoff) streamPollAttempt = 0
+    if (resetBackoff) {
+      streamPollAttempt = 0
+      streamPollErrorCount = 0
+    }
     if (!streamPollTimer) return
     clearTimeout(streamPollTimer)
     streamPollTimer = null
@@ -413,14 +436,21 @@ export function useViewerMediaCore(ctx) {
     scheduleStreamOverlay()
     streamProgress.value = 0
 
+    const controller = new AbortController()
+    streamPollController = controller
+
     try {
       // Only opening a video can retry a failed preview. Progress polls cannot.
-      const { data } = await api.get(statusUrl, { params: { retry: true } })
-      if (activeStreamStatusUrl !== statusUrl) return
+      const { data } = await api.get(statusUrl, {
+        params: { retry: true },
+        signal: controller.signal,
+        skipConnectionRecovery: true,
+      })
+      if (activeStreamStatusUrl !== statusUrl || controller.signal.aborted) return
       const status = String(data?.status || '').toLowerCase()
 
       if (status === 'complete') {
-        completedStreamStatusUrls.add(statusUrl)
+        markCompletedStreamStatusUrl(statusUrl)
         clearStreamPolling()
         clearStreamOverlayDelay()
         streamPreparing.value = false
@@ -442,22 +472,38 @@ export function useViewerMediaCore(ctx) {
       streamProgress.value = data?.progress || 0
       startStreamPolling(statusUrl, { resetBackoff: true })
     } catch (error) {
+      if (activeStreamStatusUrl !== statusUrl || isCanceledRequest(error, controller.signal)) return
       console.warn('Stream status check failed')
       resetStreamState()
       ctx.handleStreamError?.(error)
+    } finally {
+      if (streamPollController === controller) streamPollController = null
     }
   }
 
   async function pollStreamStatus(statusUrl) {
     if (!documentVisible.value || activeStreamStatusUrl !== statusUrl) return
+    if (streamPollAttempt >= MAX_STREAM_POLL_ATTEMPTS) {
+      resetStreamState()
+      ctx.handleStreamError?.(new Error('Preview preparation timed out. Reopen this video to check again.'))
+      return
+    }
+
+    abortStreamPollRequest()
+    const controller = new AbortController()
+    streamPollController = controller
 
     try {
-      const { data } = await api.get(statusUrl)
-      if (activeStreamStatusUrl !== statusUrl) return
+      const { data } = await api.get(statusUrl, {
+        signal: controller.signal,
+        skipConnectionRecovery: true,
+      })
+      if (activeStreamStatusUrl !== statusUrl || controller.signal.aborted) return
+      streamPollErrorCount = 0
       streamProgress.value = data?.progress || 0
       const status = String(data?.status || '').toLowerCase()
       if (status === 'complete') {
-        completedStreamStatusUrls.add(statusUrl)
+        markCompletedStreamStatusUrl(statusUrl)
         clearStreamPolling()
         clearStreamOverlayDelay()
         streamPreparing.value = false
@@ -474,9 +520,17 @@ export function useViewerMediaCore(ctx) {
         ctx.handleStreamError?.(new Error(data?.error || 'Preview could not be prepared.'))
         return
       }
-    } catch {
-      if (activeStreamStatusUrl !== statusUrl) return
+    } catch (error) {
+      if (activeStreamStatusUrl !== statusUrl || isCanceledRequest(error, controller.signal)) return
+      streamPollErrorCount += 1
       console.warn('Stream status poll failed')
+      if (streamPollErrorCount >= MAX_STREAM_POLL_ERRORS) {
+        resetStreamState()
+        ctx.handleStreamError?.(error)
+        return
+      }
+    } finally {
+      if (streamPollController === controller) streamPollController = null
     }
 
     streamPollAttempt++
@@ -502,6 +556,13 @@ export function useViewerMediaCore(ctx) {
     }
     void pollStreamStatus(activeStreamStatusUrl)
   })
+
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      clearStreamPolling()
+      clearStreamOverlayDelay()
+    })
+  }
 
   return {
     currentMedia,

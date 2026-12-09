@@ -2,6 +2,30 @@ import { isRestrictedProjectMember } from '../utils/accountAccess'
 
 const SHARE_ROUTE_NAMES = ['shared-nas', 'shared-project', 'shared-tracker', 'shared-project-file', 'shared-project-file-root']
 
+function prefetchRouteChunks(routeName) {
+  if (routeName === 'home' || !routeName) {
+    void import('../views/HomeView.vue').catch(() => {})
+  } else if (routeName === 'files') {
+    void import('../views/FileBrowserView.vue').catch(() => {})
+  } else if (routeName === 'projects') {
+    void import('../views/ProjectListView.vue').catch(() => {})
+  } else if (routeName === 'project-folder' || routeName === 'project-folder-path') {
+    void import('../views/ProjectDetailView.vue').catch(() => {})
+    void import('../views/ProjectFolderView.vue').catch(() => {})
+  } else if (routeName === 'project-tracker') {
+    void import('../views/ProjectDetailView.vue').catch(() => {})
+    void import('../components/tracker/TrackerSurface.vue').catch(() => {})
+  } else if (routeName === 'project-page') {
+    void import('../views/ProjectDetailView.vue').catch(() => {})
+    void import('../views/ProjectPageView.vue').catch(() => {})
+  } else if (routeName === 'project-sandbox') {
+    void import('../views/ProjectDetailView.vue').catch(() => {})
+    void import('../views/ProjectSandboxView.vue').catch(() => {})
+  } else if (routeName === 'settings') {
+    void import('../views/AdminView.vue').catch(() => {})
+  }
+}
+
 function getPathParamValue(pathParam) {
   if (Array.isArray(pathParam)) return pathParam.join('/')
   return pathParam || ''
@@ -59,11 +83,12 @@ export function useAppRouting({
   const { currentPath, loadSharedContent, loadFiles, loadSharedProjectContent } = fileBrowser.browser
   const {
     projectPath,
+    loadedProjectId,
     loadProjects,
+    loadProjectContents,
     openProject,
     openPage,
     openSandbox,
-    navigateProjectFolder,
   } = workspace
   const { openTracker } = tracker
   const {
@@ -87,6 +112,7 @@ export function useAppRouting({
 
     if (routeName === 'project-folder' || routeName === 'project-folder-path') {
       const folderPath = routeName === 'project-folder-path' ? getPathParamValue(params.path) : ''
+      if (loadedProjectId?.value !== currentProject.value?.id) return false
       if ((projectPath?.value || '') !== folderPath) return false
       currentTracker.value = null
       if (currentPage) currentPage.value = null
@@ -146,6 +172,7 @@ export function useAppRouting({
 
   async function handleProtectedHomeRoute(signal) {
     activeModule.value = 'home'
+    prefetchRouteChunks('home')
     currentProject.value = null
     currentTracker.value = null
     if (currentPage) currentPage.value = null
@@ -154,6 +181,8 @@ export function useAppRouting({
   }
 
   async function handleProtectedRoute(routeName, params, isStale, signal) {
+    prefetchRouteChunks(routeName)
+
     if (routeName === 'files') {
       if (!session.canAccessFileBrowser.value) {
         router.replace('/projects')
@@ -162,7 +191,7 @@ export function useAppRouting({
       activeModule.value = 'files'
       const filePath = getPathParamValue(params.path)
       currentPath.value = filePath
-      await loadFiles(filePath)
+      await loadFiles(filePath, { signal })
       if (isStale()) return
       loading.value = false
       return
@@ -182,18 +211,27 @@ export function useAppRouting({
     if (routeName === 'project-folder' || routeName === 'project-folder-path') {
       const folderPath = routeName === 'project-folder-path' ? getPathParamValue(params.path) : ''
       activeModule.value = 'projects'
-      if (
-        routeName === 'project-folder-path' &&
-        currentProject.value?.id === params.projectId &&
-        (projectPath?.value || '') === folderPath
-      ) {
+      if (routeRefMatches(currentProject.value, params.projectId, ['id'])) {
         currentTracker.value = null
         if (currentPage) currentPage.value = null
+        if (loadedProjectId?.value === currentProject.value.id && (projectPath?.value || '') === folderPath) {
+          loading.value = false
+          return
+        }
+        void loadProjects({ signal })
+        await loadProjectContents?.(params.projectId, folderPath, { signal })
+        if (isStale()) return
+        if (!folderPath && isRestrictedProjectMember(currentUser.value) && projectPath?.value) {
+          await router.replace({
+            name: 'project-folder-path',
+            params: { projectId: params.projectId, path: projectPath.value.split('/').filter(Boolean) },
+          })
+          if (isStale()) return
+        }
         loading.value = false
         return
       }
-      await loadProjects({ signal })
-      if (isStale()) return
+      void loadProjects({ signal })
       await openProject(params.projectId, {
         skipRouteUpdate: true,
         contentsPath: folderPath,
@@ -214,13 +252,12 @@ export function useAppRouting({
 
     if (routeName === 'project-tracker') {
       activeModule.value = 'projects'
+      if (!routeRefMatches(currentProject.value, params.projectId, ['id'])) {
+        void loadProjects({ signal })
+        await openProject(params.projectId, { skipRouteUpdate: true, skipContents: true, signal })
+        if (isStale()) return
+      }
       if (routeRefMatches(currentProject.value, params.projectId, ['id'])) {
-        await openTracker(params.tracker, { skipRouteUpdate: true, signal })
-      } else {
-        await loadProjects({ signal })
-        if (isStale()) return
-        await openProject(params.projectId, { skipRouteUpdate: true, signal })
-        if (isStale()) return
         await openTracker(params.tracker, { skipRouteUpdate: true, signal })
       }
       if (isStale()) return
@@ -230,11 +267,14 @@ export function useAppRouting({
 
     if (routeName === 'project-page') {
       activeModule.value = 'projects'
-      await loadProjects({ signal })
-      if (isStale()) return
-      await openProject(params.projectId, { skipRouteUpdate: true, signal })
-      if (isStale()) return
-      await openPage(params.page, { skipRouteUpdate: true, signal })
+      if (!routeRefMatches(currentProject.value, params.projectId, ['id'])) {
+        void loadProjects({ signal })
+        await openProject(params.projectId, { skipRouteUpdate: true, skipContents: true, signal })
+        if (isStale()) return
+      }
+      if (routeRefMatches(currentProject.value, params.projectId, ['id'])) {
+        await openPage(params.page, { skipRouteUpdate: true, signal })
+      }
       if (isStale()) return
       loading.value = false
       return
@@ -243,12 +283,13 @@ export function useAppRouting({
     if (routeName === 'project-sandbox') {
       activeModule.value = 'projects'
       if (!routeRefMatches(currentProject.value, params.projectId, ['id'])) {
-        await loadProjects({ signal })
-        if (isStale()) return
-        await openProject(params.projectId, { skipRouteUpdate: true, signal })
+        void loadProjects({ signal })
+        await openProject(params.projectId, { skipRouteUpdate: true, skipContents: true, signal })
         if (isStale()) return
       }
-      await openSandbox(params.sandbox, { skipRouteUpdate: true, signal })
+      if (routeRefMatches(currentProject.value, params.projectId, ['id'])) {
+        await openSandbox(params.sandbox, { skipRouteUpdate: true, signal })
+      }
       if (isStale()) return
       loading.value = false
       return
@@ -311,24 +352,32 @@ export function useAppRouting({
       return
     }
 
-    if (typeof checkSetupStatus === 'function') {
-      const needsSetup = await checkSetupStatus()
-      if (isStale()) return
-      if (needsSetup) {
-        showLogin.value = false
-        loading.value = false
-        return
-      }
-    }
-
     if (routeName === 'login') {
+      if (typeof checkSetupStatus === 'function') {
+        const needsSetup = await checkSetupStatus()
+        if (isStale()) return
+        if (needsSetup) {
+          showLogin.value = false
+          loading.value = false
+          return
+        }
+      }
       showLogin.value = true
       loading.value = false
       return
     }
 
-    const isAuthed = await checkAuth()
+    prefetchRouteChunks(routeName)
+    const [needsSetup, isAuthed] = await Promise.all([
+      typeof checkSetupStatus === 'function' ? checkSetupStatus() : Promise.resolve(false),
+      checkAuth(),
+    ])
     if (isStale()) return
+    if (needsSetup) {
+      showLogin.value = false
+      loading.value = false
+      return
+    }
 
     if (!isAuthed) {
       showLogin.value = true

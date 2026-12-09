@@ -1,30 +1,38 @@
 <template>
   <ProjectSettingsModal
-    v-if="loadedModals.has('settings')"
-    :show="settings.showProjectSettingsModal"
-    scope="project"
+    v-if="mountedModals.settings"
+    :show="settingsModalOpen"
+    :scope="activeSettingsScope"
     :is-mobile="isMobile"
-    :project="settings.activeProjectSettingsTarget"
-    :can-edit-project="settings.canEditActiveProjectSettings"
+    :project="activeSettingsScope === 'tracker' ? selection.currentProject : settings.activeProjectSettingsTarget"
+    :tracker="activeSettingsScope === 'tracker' ? selection.currentTracker : null"
+    :can-edit-project="activeSettingsScope === 'tracker' ? settings.canEditTrackerSettings : settings.canEditActiveProjectSettings"
     :can-manage-project-team="settings.canManageActiveProjectTeam"
-    :saving="settings.projectSettingsSaving"
+    :saving="activeSettingsScope === 'tracker' ? settings.trackerSettingsSaving : settings.projectSettingsSaving"
     :team-saving="settings.projectTeamSaving"
     :team-loading="settings.projectTeamLoading"
     :draft-title="settings.projectSettingsDraftTitle"
     :draft-description="settings.projectSettingsDraftDescription"
     :draft-due-date="settings.projectSettingsDraftDueDate"
     :draft-status="settings.projectSettingsDraftStatus"
+    :draft-settings="settings.trackerSettingsDraft"
     :status-options="settings.PROJECT_STATUS_OPTIONS"
     :thumbnail-url="settings.projectSettingsThumbnailUrl"
+    :delivery-logo-url="settings.trackerSettingsDeliveryLogoUrl"
     :app-identity="appIdentity"
+    :delivery-logo-uploading="settings.trackerSettingsDeliveryLogoUploading"
     :team-members="settings.projectTeamMembers"
     :team-options="settings.projectTeamOptions"
     :team-add-user-id="settings.projectTeamAddUserId"
     :team-add-role="settings.projectTeamAddRole"
     :current-user-id="session.currentUser?.id || ''"
-    :close="settings.closeProjectSettingsModal"
-    :save="settings.saveProjectSettings"
+    :close="activeSettingsScope === 'tracker' ? settings.closeTrackerSettingsModal : settings.closeProjectSettingsModal"
+    :save="activeSettingsScope === 'tracker' ? settings.saveTrackerSettings : settings.saveProjectSettings"
     :open-thumbnail-picker="openProjectThumbnailPicker"
+    :upload-delivery-logo="settings.uploadTrackerSettingsDeliveryLogo"
+    :choose-delivery-logo-from-nas="settings.chooseTrackerSettingsDeliveryLogoFromNas"
+    :remove-delivery-logo="settings.removeTrackerSettingsDeliveryLogo"
+    :open-delivery-preview="settings.openTrackerSettingsDeliveryPreview"
     :add-team-member="settings.addProjectTeamMember"
     :update-team-member="settings.updateProjectTeamMemberRole"
     :remove-team-member="settings.removeProjectTeamMember"
@@ -34,12 +42,13 @@
     @update:draft-description="settings.projectSettingsDraftDescription = $event"
     @update:draft-due-date="settings.projectSettingsDraftDueDate = $event"
     @update:draft-status="settings.projectSettingsDraftStatus = $event"
+    @update:draft-settings="updateTrackerSettings"
     @update:team-add-user-id="settings.projectTeamAddUserId = $event"
     @update:team-add-role="settings.projectTeamAddRole = $event"
   />
 
   <ProjectStorageModal
-    v-if="loadedModals.has('storage')"
+    v-if="mountedModals.storage"
     :show="settings.showProjectStorageModal"
     :project="settings.projectStorageTarget"
     :roots="settings.projectStorageRoots"
@@ -48,30 +57,8 @@
     @updated="settings.handleProjectStorageUpdated"
   />
 
-  <ProjectSettingsModal
-    v-if="loadedModals.has('settings')"
-    :show="settings.showTrackerSettingsModal"
-    scope="tracker"
-    :is-mobile="isMobile"
-    :project="selection.currentProject"
-    :tracker="selection.currentTracker"
-    :can-edit-project="settings.canEditTrackerSettings"
-    :saving="settings.trackerSettingsSaving"
-    :draft-settings="settings.trackerSettingsDraft"
-    :delivery-logo-url="settings.trackerSettingsDeliveryLogoUrl"
-    :app-identity="appIdentity"
-    :delivery-logo-uploading="settings.trackerSettingsDeliveryLogoUploading"
-    :close="settings.closeTrackerSettingsModal"
-    :save="settings.saveTrackerSettings"
-    :upload-delivery-logo="settings.uploadTrackerSettingsDeliveryLogo"
-    :choose-delivery-logo-from-nas="settings.chooseTrackerSettingsDeliveryLogoFromNas"
-    :remove-delivery-logo="settings.removeTrackerSettingsDeliveryLogo"
-    :open-delivery-preview="settings.openTrackerSettingsDeliveryPreview"
-    @update:draft-settings="updateTrackerSettings"
-  />
-
   <DashboardSettingsModal
-    v-if="loadedModals.has('dashboard')"
+    v-if="mountedModals.dashboard"
     :show="settings.showDashboardSettingsModal"
     :is-mobile="isMobile"
     :page="selection.currentPage"
@@ -85,7 +72,7 @@
   />
 
   <ProjectActionModals
-    v-if="loadedModals.has('actions')"
+    v-if="mountedModals.actions"
     :show-create-project="actions.showCreateProject"
     :new-project-title="actions.newProjectTitle"
     :new-project-desc="actions.newProjectDesc"
@@ -144,10 +131,13 @@
     @update:rename-new-description="actions.renameNewDescription = $event"
   />
 
-  <UploadTray :upload="sharedUpload.uploadQueue.length ? sharedUpload : projectUpload" />
+  <UploadTray
+    v-if="sharedUpload.uploadQueue.length || projectUpload.uploadQueue.length"
+    :upload="sharedUpload.uploadQueue.length ? sharedUpload : projectUpload"
+  />
 
   <ProjectFileImportModal
-    v-if="loadedModals.has('upload')"
+    v-if="mountedModals.projectUpload"
     :show="projectUpload.showUploadModal"
     :title="projectUpload.uploadModalTitle"
     :description="projectUpload.uploadModalDescription"
@@ -164,7 +154,7 @@
   />
 
   <ProjectFileImportModal
-    v-if="loadedModals.has('upload')"
+    v-if="mountedModals.sharedUpload"
     :show="sharedUpload.showUploadModal"
     :title="sharedUploadTitle"
     :description="sharedUploadDescription"
@@ -185,7 +175,7 @@
   />
 
   <FilePickerModal
-    v-if="loadedModals.has('picker')"
+    v-if="mountedModals.picker"
     :show="picker.showFilePicker"
     :is-version-picker-mode="picker.isVersionPickerMode"
     :file-picker-title="picker.filePickerTitle"
@@ -246,7 +236,7 @@
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, proxyRefs, reactive, watchEffect } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, proxyRefs, reactive, ref, watch } from 'vue'
 
 import { useAppChromeStore } from '../../ownership/appChrome'
 import { useAppIdentityStore } from '../../ownership/appIdentity'
@@ -259,7 +249,6 @@ import { useShareAccessContext } from '../../ownership/shareAccessContext'
 import { useTrackerStore } from '../../ownership/tracker'
 import { useViewerStore } from '../../ownership/viewer'
 import { normalizeTrackerSettings } from '../../utils/trackerSettings'
-import UploadTray from '../files/UploadTray.vue'
 
 const DashboardSettingsModal = defineAsyncComponent(() => import('./DashboardSettingsModal.vue'))
 const FilePickerModal = defineAsyncComponent(() => import('./FilePickerModalView.vue'))
@@ -267,6 +256,7 @@ const ProjectActionModals = defineAsyncComponent(() => import('./ProjectActionMo
 const ProjectFileImportModal = defineAsyncComponent(() => import('./ProjectFileImportModal.vue'))
 const ProjectSettingsModal = defineAsyncComponent(() => import('./ProjectSettingsModal.vue'))
 const ProjectStorageModal = defineAsyncComponent(() => import('./ProjectStorageModal.vue'))
+const UploadTray = defineAsyncComponent(() => import('../files/UploadTray.vue'))
 
 const fileBrowserStore = useFileBrowserStore()
 const { isMobile } = useAppChromeStore()
@@ -283,17 +273,71 @@ const session = proxyRefs(useSessionAuthStore())
 const { sharedItemType, shareRequestFiles } = useShareAccessContext()
 const { getThumbnailUrl } = useViewerStore().media.core
 
-// Load a dialog on first use, then retain it for its close transition and local
-// state. Uploads and picker operations remain owned by the existing stores.
-const loadedModals = reactive(new Set())
-watchEffect(() => {
-  if (settings.showProjectSettingsModal || settings.showTrackerSettingsModal) loadedModals.add('settings')
-  if (settings.showProjectStorageModal) loadedModals.add('storage')
-  if (settings.showDashboardSettingsModal) loadedModals.add('dashboard')
-  if (actions.showCreateProject || actions.showCreatePage || actions.showCreateSandbox || actions.showCreateTracker
-    || actions.showCreateFolder || actions.showRenameModal || thumbnails.showThumbUpload) loadedModals.add('actions')
-  if (projectUpload.showUploadModal || sharedUpload.showUploadModal) loadedModals.add('upload')
-  if (picker.showFilePicker) loadedModals.add('picker')
+// Mount dialogs on demand and unmount them once their close transition finishes
+// so large modal subtrees do not remain resident in memory when closed.
+const MODAL_UNMOUNT_DELAY_MS = 280
+const mountedModals = reactive({
+  settings: false,
+  storage: false,
+  dashboard: false,
+  actions: false,
+  projectUpload: false,
+  sharedUpload: false,
+  picker: false,
+})
+const unmountTimers = new Map()
+
+function syncModalMount(key, isOpen) {
+  const existing = unmountTimers.get(key)
+  if (existing) {
+    clearTimeout(existing)
+    unmountTimers.delete(key)
+  }
+  if (isOpen) {
+    mountedModals[key] = true
+    return
+  }
+  if (!mountedModals[key]) return
+  const timer = setTimeout(() => {
+    unmountTimers.delete(key)
+    mountedModals[key] = false
+  }, MODAL_UNMOUNT_DELAY_MS)
+  unmountTimers.set(key, timer)
+}
+
+const settingsModalOpen = computed(() => Boolean(settings.showProjectSettingsModal || settings.showTrackerSettingsModal))
+const lastSettingsScope = ref('project')
+const activeSettingsScope = computed(() => {
+  if (settings.showTrackerSettingsModal) return 'tracker'
+  if (settings.showProjectSettingsModal) return 'project'
+  return lastSettingsScope.value
+})
+watch(
+  [() => settings.showProjectSettingsModal, () => settings.showTrackerSettingsModal],
+  ([projectOpen, trackerOpen]) => {
+    if (trackerOpen) lastSettingsScope.value = 'tracker'
+    else if (projectOpen) lastSettingsScope.value = 'project'
+    syncModalMount('settings', projectOpen || trackerOpen)
+  },
+  { immediate: true },
+)
+watch(() => Boolean(settings.showProjectStorageModal), open => syncModalMount('storage', open), { immediate: true })
+watch(() => Boolean(settings.showDashboardSettingsModal), open => syncModalMount('dashboard', open), { immediate: true })
+watch(
+  () => Boolean(
+    actions.showCreateProject || actions.showCreatePage || actions.showCreateSandbox || actions.showCreateTracker
+    || actions.showCreateFolder || actions.showRenameModal || thumbnails.showThumbUpload,
+  ),
+  open => syncModalMount('actions', open),
+  { immediate: true },
+)
+watch(() => Boolean(projectUpload.showUploadModal), open => syncModalMount('projectUpload', open), { immediate: true })
+watch(() => Boolean(sharedUpload.showUploadModal), open => syncModalMount('sharedUpload', open), { immediate: true })
+watch(() => Boolean(picker.showFilePicker), open => syncModalMount('picker', open), { immediate: true })
+
+onBeforeUnmount(() => {
+  for (const timer of unmountTimers.values()) clearTimeout(timer)
+  unmountTimers.clear()
 })
 
 const sharedUploadTitle = computed(() => {

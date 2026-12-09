@@ -82,9 +82,6 @@ def create_tracker_event(
     except Exception as exc:
         # Activity creation must not fail because an external delivery route is misconfigured.
         logger.warning('Failed to enqueue notification deliveries (%s)', type(exc).__name__)
-    if event.id and event.id % 100 == 0:
-        from app.services.history_retention import prune_persistent_history
-        prune_persistent_history(db)
     return event
 
 

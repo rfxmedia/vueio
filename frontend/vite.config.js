@@ -32,16 +32,29 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (
-            id.includes('/node_modules/vue/') ||
-            id.includes('/node_modules/@vue/') ||
-            id.includes('/node_modules/vue-router/')
-          ) return 'vue-vendor'
-        }
-      }
-    }
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vue-vendor',
+              test: /[\\/]node_modules[\\/](?:vue|@vue|vue-router)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: 'app-shared',
+              tags: ['$initial'],
+              test: (id) => (
+                !/[\\/]src[\\/]components[\\/]/.test(id)
+                && !id.includes('.vue')
+                && !id.endsWith('.css')
+              ),
+              minShareCount: 2,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
   }
 })

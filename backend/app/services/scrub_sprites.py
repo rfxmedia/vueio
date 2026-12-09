@@ -7,21 +7,22 @@ anything older. One low-priority job runs at a time and prefers the 720p review 
 """
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import subprocess
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from pathlib import Path
 
 from fastapi import HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from PIL import Image
 
 from app.services.hls_streaming import get_hls_thumbnail_source, probe_video_streams
-from app.services.media import VIDEO_EXTENSIONS
+from app.services.media import VIDEO_EXTENSIONS, cached_file_response, cached_image_media_type
 from app.services.media_encoding import cuda_decode_options, software_decode_options
 from app.services.media_processing import cuda_environment, preferences, selected_device
 from app.services.media_resolution import scrub_sprite_cache_path_for_identity
@@ -34,7 +35,7 @@ SCRUB_ROWS = 5
 SCRUB_FRAME_WIDTH = 320
 SCRUB_FRAME_HEIGHT = 180
 SCRUB_FRAMES = SCRUB_COLUMNS * SCRUB_ROWS
-SCRUB_JPEG_QUALITY = 78
+SCRUB_WEBP_QUALITY = 72
 FRAME_BYTES = SCRUB_FRAME_WIDTH * SCRUB_FRAME_HEIGHT * 3
 
 # Shorter clips are read in one pass; longer ones by seeking to each sample,
@@ -44,7 +45,7 @@ CUDA_PASS_MAX_SECONDS = 60
 CUDA_PASS_MAX_FRAMES = 1800
 PASS_TIMEOUT_SECONDS = 90
 SEEK_TIMEOUT_SECONDS = 15
-# On-demand requests share a small queue; versions added in bulk may wait longer.
+# Separate queues ensure bulk warmup never starves or delays on-demand hover requests.
 ON_DEMAND_MAX_PENDING = 8
 WARMUP_MAX_PENDING = 2000
 FAILURE_RETRY_SECONDS = 15 * 60
@@ -58,9 +59,14 @@ FRAME_FILTER = ','.join((
     'format=rgb24',
 ))
 
-_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='scrub-sprite')
 _lock = threading.Lock()
-_pending: set[str] = set()
+_cond = threading.Condition(_lock)
+_on_demand_queue: deque[str] = deque()
+_warmup_queue: deque[str] = deque()
+_on_demand_pending: dict[str, tuple[Path, str, Path]] = {}
+_warmup_pending: dict[str, tuple[Path, str, Path]] = {}
+_active_key: str | None = None
+_worker_started = False
 _failed_until: dict[str, float] = {}
 
 
@@ -106,18 +112,71 @@ def _save_sheet(frames: list[bytes], output: Path) -> None:
         frame = Image.frombytes('RGB', (SCRUB_FRAME_WIDTH, SCRUB_FRAME_HEIGHT), frames[min(index, len(frames) - 1)])
         sheet.paste(frame, ((index % SCRUB_COLUMNS) * SCRUB_FRAME_WIDTH, (index // SCRUB_COLUMNS) * SCRUB_FRAME_HEIGHT))
     output.parent.mkdir(parents=True, exist_ok=True)
-    partial = output.with_name(f'{output.stem}.{uuid.uuid4().hex}.part.jpg')
+    partial = output.with_name(f'{output.stem}.{uuid.uuid4().hex}.part.webp')
     try:
-        sheet.save(partial, format='JPEG', quality=SCRUB_JPEG_QUALITY, optimize=True, progressive=True)
+        sheet.save(partial, format='WEBP', quality=SCRUB_WEBP_QUALITY, method=4)
         partial.replace(output)
     finally:
         partial.unlink(missing_ok=True)
 
 
+def _cached_metadata_probe(source: Path, cache_identity: str) -> dict | None:
+    """Reuse persisted MediaMetadata for CPU scrub jobs to avoid redundant ffprobe calls."""
+    try:
+        stat = source.stat()
+    except OSError:
+        return None
+    from app.db import SessionLocal
+    from app.models import MediaMetadata
+
+    with SessionLocal() as db:
+        row = db.query(MediaMetadata).filter(MediaMetadata.cache_identity == cache_identity).first()
+        if (
+            row is None
+            or int(row.file_size or 0) != int(stat.st_size)
+            or abs(float(row.modified_at or 0) - float(stat.st_mtime)) >= 0.001
+        ):
+            return None
+        try:
+            info = json.loads(row.info_json or '{}')
+        except Exception:
+            return None
+    if not isinstance(info, dict):
+        return None
+    duration = float(info.get('duration') or 0)
+    if duration <= 0:
+        return None
+    width, height = 0, 0
+    resolution = str(info.get('resolution') or '')
+    if 'x' in resolution:
+        try:
+            w_str, h_str = resolution.lower().split('x', 1)
+            width, height = int(w_str), int(h_str)
+        except ValueError:
+            width, height = 0, 0
+    if width <= 0 or height <= 0:
+        return None
+    codec_label = str(info.get('codec') or '').lower()
+    codec_name = 'prores' if codec_label.startswith('prores') else codec_label.split(' ', 1)[0]
+    return {
+        'duration': duration,
+        'width': width,
+        'height': height,
+        'fps': float(info.get('fps') or 24.0),
+        'codec_name': codec_name,
+        'cuda_decode': False,
+    }
+
+
 def _render(full_path: Path, cache_identity: str, output: Path) -> bool:
     # Resolve the source when the job runs; the review proxy may be ready by then.
     source = get_hls_thumbnail_source(cache_identity) or full_path
-    probe = probe_video_streams(source)
+    device = selected_device(preferences())
+    probe = None
+    if source == full_path and not (device and device.get('cuda_frames')):
+        probe = _cached_metadata_probe(source, cache_identity)
+    if probe is None:
+        probe = probe_video_streams(source)
     duration = probe['duration']
     if duration <= 0:
         return False
@@ -128,7 +187,6 @@ def _render(full_path: Path, cache_identity: str, output: Path) -> bool:
         frames = []
         # Starting CUDA costs more than it saves on a small review proxy.
         if probe.get('cuda_decode') and probe['width'] * probe['height'] > 1920 * 1080:
-            device = selected_device(preferences())
             if device and device.get('cuda_frames'):
                 # One NVDEC pass avoids 30 process starts on a short, high-resolution clip.
                 gpu_sample = sample
@@ -169,12 +227,45 @@ def _run_job(full_path: Path, cache_identity: str, output: Path) -> None:
         logger.exception('Scrub sprite job crashed for %s', full_path.name)
         with _lock:
             _failed_until[key] = time.monotonic() + FAILURE_RETRY_SECONDS
-    finally:
+
+
+def _worker_main() -> None:
+    global _active_key
+    while True:
         with _lock:
-            _pending.discard(key)
+            while not _on_demand_pending and not _warmup_pending:
+                _cond.wait()
+            job: tuple[Path, str, Path] | None = None
+            key: str | None = None
+            while _on_demand_queue and job is None:
+                candidate = _on_demand_queue.popleft()
+                job = _on_demand_pending.pop(candidate, None)
+                if job is not None:
+                    key = candidate
+            while _warmup_queue and job is None:
+                candidate = _warmup_queue.popleft()
+                job = _warmup_pending.pop(candidate, None)
+                if job is not None:
+                    key = candidate
+            if job is None:
+                continue
+            _active_key = key
+        try:
+            _run_job(*job)
+        finally:
+            with _lock:
+                _active_key = None
 
 
-def _queue(full_path: Path, cache_identity: str, *, max_pending: int) -> bool:
+def _ensure_worker_started() -> None:
+    global _worker_started
+    if _worker_started:
+        return
+    _worker_started = True
+    threading.Thread(target=_worker_main, name='scrub-sprite', daemon=True).start()
+
+
+def _queue(full_path: Path, cache_identity: str, *, priority: str) -> bool:
     """Queue a sheet. Return False when it recently failed and should not retry yet."""
     output = scrub_sprite_cache_path_for_identity(cache_identity)
     key = str(output)
@@ -182,10 +273,25 @@ def _queue(full_path: Path, cache_identity: str, *, max_pending: int) -> bool:
         if _failed_until.get(key, 0) > time.monotonic():
             return False
         _failed_until.pop(key, None)
-        if key in _pending or len(_pending) >= max_pending:
+        if key == _active_key:
             return True
-        _pending.add(key)
-    _executor.submit(_run_job, full_path, cache_identity, output)
+        if priority == 'on_demand':
+            if key in _on_demand_pending:
+                return True
+            if len(_on_demand_pending) >= ON_DEMAND_MAX_PENDING:
+                return True
+            _warmup_pending.pop(key, None)
+            _on_demand_pending[key] = (full_path, cache_identity, output)
+            _on_demand_queue.append(key)
+        else:
+            if key in _on_demand_pending or key in _warmup_pending:
+                return True
+            if len(_warmup_pending) >= WARMUP_MAX_PENDING:
+                return True
+            _warmup_pending[key] = (full_path, cache_identity, output)
+            _warmup_queue.append(key)
+        _ensure_worker_started()
+        _cond.notify()
     return True
 
 
@@ -196,19 +302,24 @@ def queue_scrub_sprite_warmup(full_path: Path | None, cache_identity: str | None
     sprite = scrub_sprite_cache_path_for_identity(cache_identity)
     if sprite.exists() and sprite.stat().st_size > 0:
         return False
-    return _queue(full_path, cache_identity, max_pending=WARMUP_MAX_PENDING)
+    return _queue(full_path, cache_identity, priority='warmup')
 
 
-def scrub_sprite_response(full_path: Path | None, cache_identity: str | None):
+def scrub_sprite_response(full_path: Path | None, cache_identity: str | None, *, request=None):
     """Serve the cached sheet, or start making it and answer 202."""
     if not cache_identity or not full_path or full_path.suffix.lower() not in VIDEO_EXTENSIONS:
         raise HTTPException(status_code=404, detail='No scrub preview for this media')
     sprite = scrub_sprite_cache_path_for_identity(cache_identity)
     if sprite.exists() and sprite.stat().st_size > 0:
-        return FileResponse(sprite, media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=31536000, immutable'})
+        return cached_file_response(
+            sprite,
+            request=request,
+            media_type=cached_image_media_type(sprite),
+            headers={'Cache-Control': 'private, max-age=31536000, immutable'},
+        )
     if not full_path.exists():
         raise HTTPException(status_code=404, detail='Media file not found')
-    if not _queue(full_path, cache_identity, max_pending=ON_DEMAND_MAX_PENDING):
+    if not _queue(full_path, cache_identity, priority='on_demand'):
         raise HTTPException(status_code=404, detail='Scrub preview is not available for this media')
     return Response(status_code=202, headers={'Cache-Control': 'no-store', 'Retry-After': '2'})
 

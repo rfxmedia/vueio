@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from subprocess import Popen
@@ -8,8 +9,9 @@ from .config import get_settings
 
 settings = get_settings()
 
-# Thread pool for background tasks
-executor = ThreadPoolExecutor(max_workers=4)
+# Cap concurrent heavy transcodes by CPU count to avoid FFmpeg thread oversubscription.
+TRANSCODE_WORKERS = max(1, min(2, (os.cpu_count() or 4) // 4))
+executor = ThreadPoolExecutor(max_workers=TRANSCODE_WORKERS, thread_name_prefix='vueio-transcode')
 
 # Track transcode progress in memory (thread-safe access via lock)
 transcode_progress: dict[str, dict] = {}

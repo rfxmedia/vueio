@@ -18,7 +18,6 @@ from app.services.horizons_fresh import (
     get_horizon_shot_by_ref,
     require_horizon_shot_view_access,
 )
-from app.services.history_retention import prune_persistent_history
 
 
 TRACKER_VIEW_PAGE_LIMIT_DEFAULT = 50
@@ -368,7 +367,7 @@ def record_tracker_view(
 ) -> dict:
     now = time.time()
     device_type = classify_tracker_view_device(request)
-    session_event, session_created = _ensure_tracker_open_event(
+    session_event, _session_created = _ensure_tracker_open_event(
         db,
         project_id=project_id,
         tracker_id=tracker_id,
@@ -380,7 +379,6 @@ def record_tracker_view(
         device_type=device_type,
         now=now,
     )
-    new_event_ids = [session_event.id] if session_created and session_event.id else []
 
     if data.action == 'media':
         shot, version = _resolve_viewed_media(
@@ -439,8 +437,6 @@ def record_tracker_view(
             )
             db.add(media_event)
             db.flush()
-            if media_event.id:
-                new_event_ids.append(media_event.id)
 
         session_event.shot_id = shot.id
         session_event.shot_version_id = version.id if version else None
@@ -449,8 +445,6 @@ def record_tracker_view(
     else:
         media_event = None
 
-    if any(event_id % 100 == 0 for event_id in new_event_ids):
-        prune_persistent_history(db, now=now)
     db.commit()
     return {
         'status': 'ok',

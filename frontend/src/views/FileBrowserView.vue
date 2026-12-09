@@ -114,7 +114,7 @@
           @sort="toggleFileSort"
         />
         <div
-          :class="viewMode === 'grid' ? 'file-grid' : 'file-list'"
+          :class="viewMode === 'grid' ? ['file-grid', { 'is-folders-only': isFoldersOnlyGrid }] : 'file-list'"
           @dragenter.prevent="shareMode && shareAllowUpload && handleSharedExternalDragEnter($event)"
           @dragover.prevent="shareMode && shareAllowUpload && handleSharedExternalDragOver($event)"
           @dragleave="shareMode && shareAllowUpload && handleSharedExternalDragLeave($event)"
@@ -189,6 +189,7 @@
 
 <script setup>
 import { computed } from 'vue'
+import '../assets/file-browser.css'
 
 import VFileBrowserControls from '../components/files/VFileBrowserControls.vue'
 import VFileBrowserItem from '../components/files/VFileBrowserItem.vue'
@@ -276,6 +277,7 @@ const browserTitle = computed(() => {
 const showUploaderColumn = computed(() => files.value.some((item) => Boolean(item.uploaded_by || item.uploader_name)))
 const folderCount = computed(() => files.value.filter(isFileBrowserFolder).length)
 const fileCount = computed(() => files.value.length - folderCount.value)
+const isFoldersOnlyGrid = computed(() => viewMode.value === 'grid' && folderCount.value > 0 && fileCount.value === 0)
 const showGridSections = computed(() => (
   viewMode.value === 'grid' && folderCount.value > 0 && fileCount.value > 0
 ))

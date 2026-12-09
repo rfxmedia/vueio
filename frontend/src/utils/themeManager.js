@@ -123,7 +123,28 @@ export function resolveThemeColors(colors = {}) {
   }
 }
 
-export function applyThemeColors(colors = {}) {
+const THEME_STORAGE_KEY = 'vueio.theme.colors.v1'
+
+function readCachedThemeColors() {
+  try {
+    const raw = globalThis.localStorage?.getItem(THEME_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? sanitizeThemeColors(parsed) : null
+  } catch {
+    return null
+  }
+}
+
+function writeCachedThemeColors(colors) {
+  try {
+    globalThis.localStorage?.setItem(THEME_STORAGE_KEY, JSON.stringify(sanitizeThemeColors(colors)))
+  } catch {
+    // Storage may be unavailable or full.
+  }
+}
+
+export function applyThemeColors(colors = {}, { persist = true } = {}) {
   if (typeof document === 'undefined') return
   const root = document.documentElement
   const resolved = resolveThemeColors(colors)
@@ -133,9 +154,17 @@ export function applyThemeColors(colors = {}) {
   for (const [cssVar, value] of Object.entries(resolved)) {
     root.style.setProperty(cssVar, value)
   }
+  if (persist) writeCachedThemeColors(resolved)
+}
+
+export function applyCachedThemeColors() {
+  const cached = readCachedThemeColors()
+  if (cached) applyThemeColors(cached, { persist: false })
+  return cached
 }
 
 export async function loadAndApplyStoredTheme() {
+  applyCachedThemeColors()
   const { data } = await api.get('/api/theme', {
     headers: { Accept: 'application/json' },
   })

@@ -785,26 +785,3 @@ def _build_zip_response(entries: Iterable[ZipEntry | tuple[Path, str]], zip_file
 
 def build_zip_entries(entries: Iterable[ZipEntry | tuple[Path, str]], zip_filename: str, background_tasks: BackgroundTasks) -> FileResponse:
     return _build_zip_response(entries, zip_filename, background_tasks)
-
-
-def build_zip_paths(full_paths: List[Path], zip_filename: str, background_tasks: BackgroundTasks) -> FileResponse:
-    budget = new_zip_discovery_budget()
-    entries: list[ZipEntry] = []
-    used_roots = set()
-    discovered_identities: set[ZipFileIdentity] = set()
-    media_root = get_settings().MEDIA_ROOT
-    for root in full_paths:
-        budget.charge_requested_root()
-        if not root.exists():
-            continue
-        base = unique_arcname(root.name or 'folder', used_roots)
-        entries.extend(collect_boundary_zip_entries(
-            root,
-            base,
-            physical_root=media_root,
-            budget=budget,
-            charge_root=False,
-            discovered_identities=discovered_identities,
-        ))
-
-    return _build_zip_response(entries, zip_filename, background_tasks)

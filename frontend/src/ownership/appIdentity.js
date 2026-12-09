@@ -13,11 +13,34 @@ function normalizeIdentity(value = {}) {
   }
 }
 
+const IDENTITY_STORAGE_KEY = 'vueio.appIdentity.v1'
+
+function readCachedIdentity() {
+  try {
+    const raw = globalThis.localStorage?.getItem(IDENTITY_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeCachedIdentity(value) {
+  try {
+    globalThis.localStorage?.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(value))
+  } catch {
+    // Storage may be unavailable or full.
+  }
+}
+
 export function createAppIdentityStore({ client = api, logger = console } = {}) {
-  const identity = ref(normalizeIdentity())
+  const identity = ref(normalizeIdentity(readCachedIdentity() || {}))
 
   function update(value) {
-    identity.value = normalizeIdentity(value)
+    const normalized = normalizeIdentity(value)
+    identity.value = normalized
+    writeCachedIdentity(normalized)
   }
 
   async function load() {

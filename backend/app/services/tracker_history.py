@@ -103,13 +103,28 @@ def _row(model: Any, fields: tuple[str, ...]) -> dict[str, Any]:
     return {field: getattr(model, field) for field in fields}
 
 
+def _estimate_row_bytes(row: dict[str, Any]) -> int:
+    total = 2
+    for key, value in row.items():
+        total += len(key) + 4
+        if isinstance(value, str):
+            total += len(value) + 2
+        elif value is None:
+            total += 4
+        elif isinstance(value, bool):
+            total += 5
+        else:
+            total += 16
+    return total
+
+
 def _append_snapshot_row(
     rows: list[dict[str, Any]],
     row: dict[str, Any],
     budget: dict[str, int],
 ) -> None:
     next_records = budget['records'] + 1
-    next_bytes = budget['bytes'] + len(_state_bytes(row)) + 1
+    next_bytes = budget['bytes'] + _estimate_row_bytes(row) + 1
     if next_records > MAX_SNAPSHOT_RECORDS or next_bytes > MAX_SNAPSHOT_BYTES:
         raise SnapshotLimitExceeded
     budget['records'] = next_records
@@ -229,7 +244,7 @@ def capture_tracker_state(db: Session, *, project_id: str, tracker_id: str) -> d
         raise HTTPException(status_code=404, detail='Tracker not found')
 
     tracker_row = _row(tracker, TRACKER_FIELDS)
-    budget = {'bytes': len(_state_bytes(tracker_row)) + 1024, 'records': 0}
+    budget = {'bytes': _estimate_row_bytes(tracker_row) + 1024, 'records': 0}
     shots: list[dict[str, Any]] = []
     shot_models = (
         db.query(HorizonShot)
@@ -393,7 +408,7 @@ def _encode_state(state: dict[str, Any]) -> tuple[bytes, str]:
     raw = _state_bytes(state)
     if len(raw) > MAX_SNAPSHOT_BYTES:
         raise SnapshotLimitExceeded
-    compressed = zlib.compress(raw, level=6)
+    compressed = zlib.compress(raw, level=1)
     if len(compressed) > MAX_COMPRESSED_SNAPSHOT_BYTES:
         raise SnapshotLimitExceeded
     return compressed, hashlib.sha256(raw).hexdigest()
@@ -506,11 +521,13 @@ def capture_tracker_event_state(db: Session, event: TrackerEvent) -> None:
         )
     db.add(event)
     db.flush()
-    _prune_tracker_snapshot_budget(
-        db,
-        project_id=event.project_id,
-        tracker_id=event.tracker_id,
-    )
+    snapshot_size = len(event.state_snapshot) if event.state_snapshot else 0
+    if event.id is None or event.id % 10 == 0 or snapshot_size >= 4 * 1024 * 1024:
+        _prune_tracker_snapshot_budget(
+            db,
+            project_id=event.project_id,
+            tracker_id=event.tracker_id,
+        )
 
 
 def _target_state(db: Session, event: TrackerEvent) -> dict[str, Any]:

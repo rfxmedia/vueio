@@ -1,15 +1,28 @@
 import * as THREE from 'three'
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-import { FBXLoader } from 'three/addons/loaders/FBXLoader.js'
-import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
-import { MTLLoader } from 'three/addons/loaders/MTLLoader.js'
-import { STLLoader } from 'three/addons/loaders/STLLoader.js'
-import { DRACOLoader, DRACO_GLTF_CONFIG } from 'three/addons/loaders/DRACOLoader.js'
-import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js'
-import { TGALoader } from 'three/addons/loaders/TGALoader.js'
-import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { modelPreviewUrl } from './modelThumbnails'
+
+async function loadFormatLoaders(ext, { needsTga = false, needsMtl = false } = {}) {
+  const tasks = {}
+  if (needsTga) tasks.tga = import('three/addons/loaders/TGALoader.js')
+  if (ext === 'glb' || ext === 'gltf') {
+    tasks.gltf = import('three/addons/loaders/GLTFLoader.js')
+    tasks.draco = import('three/addons/loaders/DRACOLoader.js')
+    tasks.ktx2 = import('three/addons/loaders/KTX2Loader.js')
+    tasks.meshopt = import('three/addons/libs/meshopt_decoder.module.js')
+  } else if (ext === 'fbx') {
+    tasks.fbx = import('three/addons/loaders/FBXLoader.js')
+  } else if (ext === 'obj') {
+    tasks.obj = import('three/addons/loaders/OBJLoader.js')
+    if (needsMtl) tasks.mtl = import('three/addons/loaders/MTLLoader.js')
+  } else if (ext === 'stl') {
+    tasks.stl = import('three/addons/loaders/STLLoader.js')
+  }
+  const entries = await Promise.all(
+    Object.entries(tasks).map(async ([key, promise]) => [key, await promise]),
+  )
+  return Object.fromEntries(entries)
+}
 
 export async function fetchModelBytes(url, signal, onProgress, priority = 'auto') {
   const response = await fetch(url, { credentials: 'same-origin', signal, priority })
@@ -208,26 +221,23 @@ export async function loadModel(source, manifest, renderer, signal, onProgress, 
   // The server authorizes declared companion files. A model may never make
   // arbitrary network requests or read other files next to a shared model.
   manager.setURLModifier(url => companionUrl(dependencies, url))
-  manager.addHandler(/\.tga$/i, new TGALoader(manager))
   let textureLoads = 0
   const startItem = manager.itemStart.bind(manager), endItem = manager.itemEnd.bind(manager)
   let resolveTextures
   manager.itemStart = url => { textureLoads++; startItem(url) }
   manager.itemEnd = url => { endItem(url); if (--textureLoads === 0) resolveTextures?.() }
   manager.onError = () => { textureErrors++ }
-  // The build serves these decoders as cached, compressed assets.
-  const draco = new DRACOLoader().setDecoderPath(DRACO_GLTF_CONFIG).setWorkerLimit(1)
-  const ktx = new KTX2Loader().setWorkerLimit(1).detectSupport(renderer)
-  // KTX2 textures use the same companion-file guard. The decoder files load directly.
-  const loadKtx = ktx.load.bind(ktx)
-  ktx.load = (url, onLoad, onProgress, onError) => loadKtx(manager.resolveURL(url), onLoad, onProgress, error => { textureErrors++; onError(error) })
   // Stops the other downloads when one fails or the caller cancels.
   const downloads = new AbortController()
   const cancel = () => downloads.abort()
   signal.addEventListener('abort', cancel)
-  let root, animations = []
+  let root, animations = [], draco = null, ktx = null
   try {
-    const libraries = new Map(), queue = [...(manifest.dependencies || [])]
+    const ext = manifest.format
+    const declaredDeps = manifest.dependencies || []
+    const needsTga = ext === 'fbx' || declaredDeps.some(name => /\.tga$/i.test(name))
+    const needsMtl = ext === 'obj' && (manifest.materials || []).length > 0
+    const libraries = new Map(), queue = [...declaredDeps]
     let failed = 0
     const download = async () => {
       for (let name = queue.shift(); name; name = queue.shift()) {
@@ -247,17 +257,34 @@ export async function loadModel(source, manifest, renderer, signal, onProgress, 
         dependencies.set(name, url)
       }
     }
-    // Three companion downloads at a time leave connections free for the rest of the app.
-    const [buffer] = await Promise.all([fetchModelBytes(modelPreviewUrl(source, 'source'), downloads.signal, onProgress, priority), download(), download(), download()])
+    // Load the format-specific Three.js loaders in parallel with downloading the model bytes.
+    const [buffer, loaders] = await Promise.all([
+      fetchModelBytes(modelPreviewUrl(source, 'source'), downloads.signal, onProgress, priority),
+      loadFormatLoaders(ext, { needsTga, needsMtl }),
+      download(),
+      download(),
+      download(),
+    ])
     signal.throwIfAborted()
-    const ext = manifest.format
+    if (loaders.tga?.TGALoader) {
+      manager.addHandler(/\.tga$/i, new loaders.tga.TGALoader(manager))
+    }
     if (ext === 'glb' || ext === 'gltf') {
-      const loader = new GLTFLoader(manager).setDRACOLoader(draco).setKTX2Loader(ktx).setMeshoptDecoder(MeshoptDecoder)
+      // The build serves these decoders as cached, compressed assets.
+      draco = new loaders.draco.DRACOLoader().setDecoderPath(loaders.draco.DRACO_GLTF_CONFIG).setWorkerLimit(1)
+      ktx = new loaders.ktx2.KTX2Loader().setWorkerLimit(1).detectSupport(renderer)
+      // KTX2 textures use the same companion-file guard. The decoder files load directly.
+      const loadKtx = ktx.load.bind(ktx)
+      ktx.load = (url, onLoad, onProgress, onError) => loadKtx(manager.resolveURL(url), onLoad, onProgress, error => { textureErrors++; onError(error) })
+      const loader = new loaders.gltf.GLTFLoader(manager)
+        .setDRACOLoader(draco)
+        .setKTX2Loader(ktx)
+        .setMeshoptDecoder(loaders.meshopt.MeshoptDecoder)
       const gltf = await loader.parseAsync(buffer, '')
       root = gltf.scene
       animations = gltf.animations
     } else if (ext === 'fbx') {
-      root = new FBXLoader(manager).parse(buffer, '')
+      root = new loaders.fbx.FBXLoader(manager).parse(buffer, '')
       animations = root.animations || []
       root.traverse(object => {
         for (const material of materialsOf(object)) {
@@ -265,17 +292,17 @@ export async function loadModel(source, manifest, renderer, signal, onProgress, 
         }
       })
     } else if (ext === 'obj') {
-      const loader = new OBJLoader(manager)
+      const loader = new loaders.obj.OBJLoader(manager)
       // Several material libraries merge into one. Texture names still resolve by file name.
       const names = (manifest.materials || []).filter(name => libraries.has(name))
-      if (names.length) {
-        const materials = new MTLLoader(manager).parse(names.map(name => libraries.get(name)).join('\n'), names[0].slice(0, names[0].lastIndexOf('/') + 1))
+      if (names.length && loaders.mtl?.MTLLoader) {
+        const materials = new loaders.mtl.MTLLoader(manager).parse(names.map(name => libraries.get(name)).join('\n'), names[0].slice(0, names[0].lastIndexOf('/') + 1))
         materials.preload()
         loader.setMaterials(materials)
       }
       root = loader.parse(new TextDecoder().decode(buffer))
     } else if (ext === 'stl') {
-      const geometry = new STLLoader().parse(buffer)
+      const geometry = new loaders.stl.STLLoader().parse(buffer)
       root = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0xb7bec2, roughness: 0.6, vertexColors: geometry.hasColors }))
       root.rotation.x = -Math.PI / 2
     } else throw new Error('This model format is not supported.')
@@ -329,8 +356,8 @@ export async function loadModel(source, manifest, renderer, signal, onProgress, 
   } finally {
     downloads.abort()
     signal.removeEventListener('abort', cancel)
-    draco.dispose()
-    ktx.dispose()
+    draco?.dispose()
+    ktx?.dispose()
     for (const url of blobs) URL.revokeObjectURL(url)
   }
 }

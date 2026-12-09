@@ -267,7 +267,8 @@
 </template>
 
 <script>
-// Unsaved drafts by sandbox id, kept while Vueio stays open.
+// Unsaved drafts by sandbox id, kept while Vueio stays open (LRU-capped).
+const MAX_UNSAVED_DRAFTS = 5
 const unsavedDrafts = new Map()
 </script>
 
@@ -564,6 +565,7 @@ function confirmDiscard() {
 
 function stopEditing() {
   if (!confirmDiscard()) return
+  if (openId) unsavedDrafts.delete(openId)
   editing.value = false
   reviewing.value = false
 }
@@ -583,6 +585,8 @@ async function save({ force = false } = {}) {
     draftOrigin.value = text
     draftBase.value = data.latest_version
     message.value = ''
+    const savedId = sandbox.value?.id || openId
+    if (savedId) unsavedDrafts.delete(savedId)
     notify(data.changed ? `Saved version ${data.latest_version}` : 'This is already the current version')
     if (reviewing.value) {
       editing.value = false
@@ -601,6 +605,7 @@ async function save({ force = false } = {}) {
 }
 
 async function discardForLatest() {
+  if (openId) unsavedDrafts.delete(openId)
   conflict.value = null
   editing.value = false
   reviewing.value = false
@@ -625,8 +630,18 @@ function onBeforeUnload(event) {
 // Unsaved work survives leaving the sandbox inside Vueio, such as a click in
 // the sidebar: it comes back when the sandbox opens again.
 function stashDraft(id = openId) {
-  if (!id || !dirty.value) return
+  if (!id) return
+  if (!dirty.value) {
+    unsavedDrafts.delete(id)
+    return
+  }
+  unsavedDrafts.delete(id)
   unsavedDrafts.set(id, { text: draft.value, origin: draftOrigin.value, base: draftBase.value, message: message.value, review: reviewing.value })
+  while (unsavedDrafts.size > MAX_UNSAVED_DRAFTS) {
+    const oldestKey = unsavedDrafts.keys().next().value
+    if (oldestKey === undefined) break
+    unsavedDrafts.delete(oldestKey)
+  }
 }
 
 function resumeDraft(id) {
@@ -1330,8 +1345,7 @@ onBeforeUnmount(() => {
   place-items: center;
   border: 2px dashed color-mix(in srgb, var(--sbx-tone) 60%, transparent);
   border-radius: 16px;
-  background: color-mix(in srgb, var(--v-bg-base) 78%, transparent);
-  backdrop-filter: blur(4px);
+  background: color-mix(in srgb, var(--v-bg-base) 90%, transparent);
   pointer-events: none;
 }
 

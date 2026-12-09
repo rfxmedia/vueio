@@ -4,15 +4,15 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from fastapi import HTTPException, Response
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -20,7 +20,7 @@ from app.db import SessionLocal
 from app.models import TranscodeJob
 from app.runtime_state import executor, transcode_cancel_requested, transcode_processes, transcode_progress
 from app.services.media_encoding import can_decode_on_cuda
-from app.services.media import is_video, probe_duration_seconds
+from app.services.media import cached_file_response, etag_matches_request, is_video, probe_duration_seconds
 from app.services.media_resolution import source_signature
 from app.services.media_processing import MediaProcess
 from app.services.media_resolution import hls_master_playlist_path_for_identity, hls_package_dir_for_identity, legacy_media_source_identities
@@ -40,18 +40,22 @@ from app.services.transcode_lifecycle import (
     touch_transcode_access,
 )
 
-HLS_SEGMENT_SECONDS = 1.0
-HLS_SHORT_CLIP_THRESHOLD_SECONDS = 2.0
-HLS_SHORT_CLIP_MAX_FRAMES = 60
-HLS_SHORT_CLIP_SEGMENT_SECONDS = 0.25
-HLS_PACKAGE_PROFILE_VERSION = 'review-quality-v8-crf16'
+HLS_SEGMENT_SECONDS = 2.0
+HLS_SHORT_CLIP_THRESHOLD_SECONDS = 3.0
+HLS_SHORT_CLIP_MAX_FRAMES = 90
+HLS_SHORT_CLIP_SEGMENT_SECONDS = 1.0
+HLS_PACKAGE_PROFILE_VERSION = 'review-quality-v9-abr-crf20'
 HLS_GENERATION_RE = re.compile(r'^[0-9a-f]{12}$')
 HLS_PACKAGE_METADATA = '.vueio-hls-package.json'
 settings = get_settings()
 HLS_STANDARD_RENDITIONS = [
-    {'height': 1080, 'bitrate': '16000k', 'maxrate': '18000k', 'bufsize': '24000k', 'audio_bitrate': '160k'},
-    {'height': 720, 'bitrate': '6000k', 'maxrate': '6600k', 'bufsize': '9000k', 'audio_bitrate': '128k'},
+    {'height': 1080, 'bitrate': '6500k', 'maxrate': '8000k', 'bufsize': '16000k', 'audio_bitrate': '128k'},
+    {'height': 720, 'bitrate': '2800k', 'maxrate': '3400k', 'bufsize': '6800k', 'audio_bitrate': '128k'},
+    {'height': 480, 'bitrate': '1100k', 'maxrate': '1400k', 'bufsize': '2800k', 'audio_bitrate': '96k'},
 ]
+_VALIDATED_HLS_CACHE_MAX = 1024
+_validated_hls_packages: OrderedDict[tuple[str, int, int, tuple[int, ...], bool], bool] = OrderedDict()
+_validated_hls_lock = threading.Lock()
 
 
 def _is_nonempty_file(path: Path) -> bool:
@@ -318,6 +322,7 @@ def _probe_video_generation(input_path: Path, generation: str) -> dict:
         'duration': duration,
         'width': width,
         'height': height,
+        'sample_aspect_ratio': (video_stream or {}).get('sample_aspect_ratio'),
         'codec_name': (video_stream or {}).get('codec_name', ''),
         'cuda_decode': can_decode_on_cuda(video_stream),
         'fps': fps if fps > 0 else 24.0,
@@ -377,10 +382,9 @@ def _hls_segment_seconds_for_probe(probe: dict) -> float:
 
 
 def _hls_gop_frames_for_probe(probe: dict) -> int:
-    if _is_short_hls_clip(probe):
-        return 1
     fps = float(probe.get('fps') or 24.0)
-    return max(12, int(round(fps * HLS_SEGMENT_SECONDS)))
+    segment_seconds = _hls_segment_seconds_for_probe(probe)
+    return max(12, min(1000, int(round(fps * segment_seconds))))
 
 
 
@@ -516,6 +520,49 @@ def _safe_package_child(package_dir: Path, rel_path: str) -> Path | None:
         return child
     except Exception:
         return None
+
+
+def validate_hls_package_fast(package_dir: Path, probe: dict) -> bool:
+    """Lightweight read-time validation. Full segment verification runs once at publish."""
+    master_playlist = package_dir / 'master.m3u8'
+    try:
+        master_stat = master_playlist.stat()
+    except OSError:
+        return False
+    if master_stat.st_size <= 0:
+        return False
+
+    source_height = int(probe.get('height') or 0)
+    has_audio = bool(probe.get('has_audio'))
+    expected_heights = tuple(sorted(_expected_hls_heights(source_height)))
+    cache_key = (str(package_dir), int(master_stat.st_mtime_ns), int(master_stat.st_size), expected_heights, has_audio)
+    with _validated_hls_lock:
+        if cache_key in _validated_hls_packages:
+            _validated_hls_packages.move_to_end(cache_key)
+            return True
+
+    if not _package_has_current_profile(package_dir):
+        return False
+    if not _master_playlist_has_expected_renditions(master_playlist, source_height, has_audio):
+        return False
+
+    master_entries = _playlist_media_entries(master_playlist)
+    if not master_entries or len(master_entries) != len(expected_heights):
+        return False
+
+    for variant_entry in master_entries:
+        if variant_entry.startswith(('http://', 'https://', '/')) or '..' in Path(variant_entry).parts:
+            return False
+        variant_path = _safe_package_child(package_dir, variant_entry)
+        if variant_path is None or variant_path.suffix.lower() != '.m3u8' or not _is_nonempty_file(variant_path):
+            return False
+
+    with _validated_hls_lock:
+        _validated_hls_packages[cache_key] = True
+        _validated_hls_packages.move_to_end(cache_key)
+        while len(_validated_hls_packages) > _VALIDATED_HLS_CACHE_MAX:
+            _validated_hls_packages.popitem(last=False)
+    return True
 
 
 def validate_hls_package(package_dir: Path, probe: dict) -> bool:
@@ -774,8 +821,6 @@ def package_video_to_hls_with_progress(input_path: Path, package_dir: Path, job_
                     raise RuntimeError('HLS attempt was cancelled')
                 if expected_source_signature and source_signature(input_path) != expected_source_signature:
                     raise RuntimeError('source generation changed before publish')
-                if not validate_hls_package(tmp_dir, probe):
-                    raise RuntimeError('HLS package validation failed before publish')
                 _publish_hls_package(tmp_dir, package_dir, job_key)
                 tmp_dir = None
                 output_path = _active_hls_package_dir(package_dir) / 'master.m3u8'
@@ -817,7 +862,7 @@ def ensure_hls_package_running(db: Session, *, job_key: str, input_path: Path, r
 
     probe = probe_video_streams(input_path)
     if has_master_playlist:
-        if validate_hls_package(active_package_dir, probe):
+        if validate_hls_package_fast(active_package_dir, probe):
             if not job:
                 job = TranscodeJob(
                     file_path=package_job_key,
@@ -912,7 +957,7 @@ def _rewrite_playlist_content(content: str, build_asset_url) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def build_hls_asset_response(package_dir: Path, asset_path: str, build_asset_url):
+def build_hls_asset_response(package_dir: Path, asset_path: str, build_asset_url, *, immutable: bool = False, request=None):
     package_root = package_dir.resolve()
     resolved_path = (package_root / asset_path).resolve()
     try:
@@ -923,19 +968,32 @@ def build_hls_asset_response(package_dir: Path, asset_path: str, build_asset_url
         raise HTTPException(status_code=404, detail='HLS asset not found')
 
     if resolved_path.suffix.lower() == '.m3u8':
+        if immutable and resolved_path.name != 'master.m3u8':
+            stat = resolved_path.stat()
+            etag = f'"{package_root.name}-{resolved_path.name}-{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+            headers = {
+                'Cache-Control': 'private, max-age=31536000, immutable',
+                'ETag': etag,
+            }
+            if etag_matches_request(request, etag):
+                return Response(status_code=304, headers=headers)
+        else:
+            headers = {'Cache-Control': 'no-store, max-age=0'}
         content = resolved_path.read_text(encoding='utf-8')
         rewritten = _rewrite_playlist_content(content, build_asset_url)
         return Response(
             content=rewritten,
             media_type='application/vnd.apple.mpegurl',
-            headers={'Cache-Control': 'no-store, max-age=0'},
+            headers=headers,
         )
 
     media_type = 'video/mp2t' if resolved_path.suffix.lower() == '.ts' else 'application/octet-stream'
-    return FileResponse(
+    cache_control = 'private, max-age=31536000, immutable' if immutable else 'private, max-age=3600, immutable'
+    return cached_file_response(
         resolved_path,
+        request=request,
         media_type=media_type,
-        headers={'Cache-Control': 'private, max-age=3600, immutable'},
+        headers={'Cache-Control': cache_control},
     )
 
 
@@ -956,13 +1014,14 @@ def get_hls_manifest_response(db: Session, *, job_key: str, input_path: Path, bu
         query['hls_generation'] = generation
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
-    response = build_hls_asset_response(active_package_dir, 'master.m3u8', build_generation_asset_url)
+    response = build_hls_asset_response(active_package_dir, 'master.m3u8', build_generation_asset_url, immutable=False)
     return response
 
 
-def get_hls_asset_response(*, job_key: str, asset_path: str, build_asset_url, hls_generation: str | None = None):
+def get_hls_asset_response(*, job_key: str, asset_path: str, build_asset_url, hls_generation: str | None = None, request=None):
     package_job_key = hls_job_key(job_key)
     touch_transcode_access(package_job_key)
+    immutable = bool(hls_generation)
     if hls_generation:
         generation = str(hls_generation or '').strip()
         package_dir = _hls_package_dir_from_generation(package_job_key, generation)
@@ -977,7 +1036,7 @@ def get_hls_asset_response(*, job_key: str, asset_path: str, build_asset_url, hl
         query['hls_generation'] = generation
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
-    response = build_hls_asset_response(package_dir, asset_path, build_generation_asset_url)
+    response = build_hls_asset_response(package_dir, asset_path, build_generation_asset_url, immutable=immutable, request=request)
     return response
 
 

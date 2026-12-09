@@ -13,13 +13,14 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from fastapi import HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from PIL import Image
+from starlette.concurrency import run_in_threadpool
 
 from app.db import SessionLocal
 from app.models import TranscodeJob
 from app.runtime_state import executor, transcode_processes, transcode_progress
-from app.services.media import MODEL_EXTENSIONS, THUMBNAIL_WIDTH, get_file_hash
+from app.services.media import MODEL_EXTENSIONS, THUMBNAIL_WIDTH, cached_file_response, get_file_hash
 from app.services.media_resolution import source_signature, thumbnail_cache_path_for_identity, transcode_cache_path_for_identity
 from app.services.storage_capacity import ensure_data_capacity
 from app.services.upload_payloads import read_bounded_upload, require_valid_image
@@ -359,47 +360,61 @@ def _thumbnail_state(source: Path, publisher: bool) -> dict:
     return {'needs_thumbnail': missing, 'thumbnail_generation': source_signature(source) if missing else ''}
 
 
-async def save_model_thumbnail(full_path: Path | None, file: UploadFile, generation: str):
-    """Store a browser-rendered thumbnail. Call ONLY after the route authorizes
-    the source and confirms that the user may change its thumbnail."""
-    source = _require_model(full_path)
+MODEL_THUMBNAIL_ACCEPTED_SIZES = {
+    (960, 540),
+    (THUMBNAIL_WIDTH, THUMBNAIL_WIDTH * 9 // 16),
+}
+
+
+def _write_model_thumbnail(source: Path, contents: bytes, generation: str) -> dict:
     if generation != source_signature(source):
         raise HTTPException(409, 'The model changed. Open it again to update the thumbnail.')
-    contents = await read_bounded_upload(file, max_bytes=2 * 1024 * 1024, empty_detail='The thumbnail is empty.', too_large_detail='The thumbnail is too large.')
     require_valid_image(contents, detail='The thumbnail is not a valid image.', allowed_formats={'JPEG', 'PNG', 'WEBP'})
+    target_size = (THUMBNAIL_WIDTH, THUMBNAIL_WIDTH * 9 // 16)
     with Image.open(BytesIO(contents)) as image:
-        if image.size != (THUMBNAIL_WIDTH, THUMBNAIL_WIDTH * 9 // 16):
+        if image.size not in MODEL_THUMBNAIL_ACCEPTED_SIZES:
             raise HTTPException(422, 'The thumbnail size is not valid.')
         image = image.convert('RGB')
+        if image.size != target_size:
+            image = image.resize(target_size, Image.Resampling.LANCZOS)
     target = model_thumbnail_path(source)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f'{target.stem}.{uuid4().hex}.tmp')
+    temporary = target.with_name(f'{target.stem}.{uuid4().hex}.tmp.webp')
     try:
-        image.save(temporary, format='JPEG', quality=88, optimize=True, progressive=True)
+        image.save(temporary, format='WEBP', quality=82, method=4)
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
     return {'status': 'saved'}
 
 
-def serve_model(full_path: Path | None, cache_identity: str | None, db, *, resource='manifest', name='', frame=0, generation='', retry=False, publisher=False):
+async def save_model_thumbnail(full_path: Path | None, file: UploadFile, generation: str):
+    """Store a browser-rendered thumbnail. Call ONLY after the route authorizes
+    the source and confirms that the user may change its thumbnail."""
+    source = await run_in_threadpool(_require_model, full_path)
+    contents = await read_bounded_upload(file, max_bytes=2 * 1024 * 1024, empty_detail='The thumbnail is empty.', too_large_detail='The thumbnail is too large.')
+    return await run_in_threadpool(_write_model_thumbnail, source, contents, generation)
+
+
+def serve_model(full_path: Path | None, cache_identity: str | None, db, *, resource='manifest', name='', frame=0, generation='', retry=False, publisher=False, request=None):
     """Called ONLY after the normal file/share resolver authorizes the source."""
     source = _require_model(full_path)
     suffix = source.suffix.lower()
     limit = MAX_ALEMBIC_BYTES if suffix == '.abc' else MAX_MODEL_BYTES
     if source.stat().st_size > limit:
         raise HTTPException(413, 'This model is too large for a browser preview. Export a smaller review model.')
-    headers = {'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'}
+    no_store_headers = {'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'}
+    cached_headers = {'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff'}
     if resource == 'thumbnail':
-        return JSONResponse({'format': suffix[1:], 'size': source.stat().st_size, **_thumbnail_state(source, publisher)}, headers=headers)
+        return JSONResponse({'format': suffix[1:], 'size': source.stat().st_size, **_thumbnail_state(source, publisher)}, headers=no_store_headers)
     if suffix != '.abc':
         if resource == 'source':
-            return FileResponse(source, media_type='application/octet-stream', headers=headers)
+            return cached_file_response(source, request=request, media_type='application/octet-stream', headers=cached_headers)
         found = _dependencies(source)
         if resource == 'manifest':
-            return JSONResponse({'format': suffix[1:], 'status': 'complete', **found, **_thumbnail_state(source, publisher)}, headers=headers)
+            return JSONResponse({'format': suffix[1:], 'status': 'complete', **found, **_thumbnail_state(source, publisher)}, headers=no_store_headers)
         if resource == 'dependency' and name in found['dependencies']:
-            return FileResponse(_companion(source, name), headers=headers)
+            return cached_file_response(_companion(source, name), request=request, headers=cached_headers)
         raise HTTPException(404, 'Model resource not found.')
     signature = source_signature(source)
     key = artifact_job_key(cache_identity or str(source), 'model', f'alembic-v1-{get_file_hash(signature)}')
@@ -415,11 +430,20 @@ def serve_model(full_path: Path | None, cache_identity: str | None, db, *, resou
         path = output / f'{frame:05}.bin.gz'
         if not path.is_file():
             raise HTTPException(404, 'This model frame is no longer cached. Reopen the model.')
-        return FileResponse(path, media_type='application/octet-stream', headers={**headers, 'Content-Encoding': 'gzip'})
+        return cached_file_response(
+            path,
+            request=request,
+            media_type='application/octet-stream',
+            headers={
+                'Cache-Control': 'private, max-age=31536000, immutable',
+                'X-Content-Type-Options': 'nosniff',
+                'Content-Encoding': 'gzip',
+            },
+        )
     if resource != 'manifest':
         raise HTTPException(404, 'Model resource not found.')
     if job and job.status == 'error' and not retry:
-        return JSONResponse({'format': 'abc', 'status': 'error', 'error': _ERROR}, headers=headers)
+        return JSONResponse({'format': 'abc', 'status': 'error', 'error': _ERROR}, headers=no_store_headers)
     if data.get('status') != 'complete' and not transcode_claim_is_active(key):
         decoder = _decoder()
         if not decoder:
@@ -435,4 +459,4 @@ def serve_model(full_path: Path | None, cache_identity: str | None, db, *, resou
                     raise
         data = {}  # A stale partial manifest must never look playable after restart.
     return JSONResponse({'format': 'abc', 'status': 'queued', 'ready_frames': 0, 'progress': 0, **data, 'generation': token,
-                         **_thumbnail_state(source, publisher)}, headers=headers)
+                         **_thumbnail_state(source, publisher)}, headers=no_store_headers)

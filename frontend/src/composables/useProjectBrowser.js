@@ -13,6 +13,7 @@ import {
 import { isFileBrowserFile, isFileBrowserFolder } from '../utils/fileBrowserItems'
 import { isRestrictedProjectMember } from '../utils/accountAccess'
 import {
+  isWorkspacePayloadFresh,
   readWorkspacePayload,
   requestWorkspacePayload,
   workspaceCacheKey,
@@ -56,8 +57,14 @@ export function useProjectBrowser({
     sortItems,
   } = browserViewState
 
-  function workspaceFoldersFirst(items) {
-    return [...items].sort((left, right) => Number(Boolean(right?.is_workspace)) - Number(Boolean(left?.is_workspace)))
+  function sortFoldersWorkspaceFirst(items) {
+    const workspace = []
+    const regular = []
+    for (const item of items) {
+      if (item?.is_workspace) workspace.push(item)
+      else regular.push(item)
+    }
+    return [...sortItems(workspace), ...sortItems(regular)]
   }
 
   function trackersByLatestActivity(items) {
@@ -81,8 +88,8 @@ export function useProjectBrowser({
   ))
   const projectPageItems = computed(() => projectVueAssetItems.value.filter((item) => item.type === 'page'))
   const projectSandboxItems = computed(() => projectVueAssetItems.value.filter((item) => item.type === 'sandbox'))
-  const projectFolderItems = computed(() => workspaceFoldersFirst(
-    sortItems(projectContents.value.filter(isFileBrowserFolder)),
+  const projectFolderItems = computed(() => sortFoldersWorkspaceFirst(
+    projectContents.value.filter(isFileBrowserFolder),
   ))
   const projectTrackerItems = computed(() => trackersByLatestActivity(
     projectVueAssetItems.value.filter((item) => item.type === 'tracker'),
@@ -126,10 +133,10 @@ export function useProjectBrowser({
     resetRenderLimit: resetProjectFolderRenderLimit,
     loadMoreItems: loadMoreProjectFolders,
   } = useBrowserRenderWindow(projectFolderItems, { batchSize: 200 })
-  const projectBrowserEntries = computed(() => workspaceFoldersFirst(sortItems([
+  const projectBrowserEntries = computed(() => [
     ...visibleProjectFolderItems.value,
     ...visibleProjectFileItems.value,
-  ])))
+  ])
   const projectShowUploader = computed(() => projectFileItems.value.some((item) => Boolean(item.uploaded_by || item.uploader_name)))
 
   let projectLoadToken = 0
@@ -146,6 +153,16 @@ export function useProjectBrowser({
 
   function accessScope() {
     return shareMode.value ? `share:${pendingShareId.value}` : `user:${getCurrentUser()?.id || ''}`
+  }
+
+  function resetLoadedProjectContents() {
+    loadedProjectId.value = ''
+    loadedScope.value = ''
+    projectContents.value = []
+    projectPath.value = ''
+    projectBreadcrumbs.value = []
+    projectFolderContext.value = cloneProjectFolderContext()
+    projectRootVueAssets.value = { projectId: '', items: null }
   }
 
   function applyProjectContentsSnapshot(snapshot, { preserveWindow = false } = {}) {
@@ -246,11 +263,13 @@ export function useProjectBrowser({
       const cached = readWorkspacePayload(cacheKey)
       if (cached) {
         if (options.commit !== false) applyProjectContentsSnapshot(cached)
-        void loadProjectContents(projectId, path, {
-          ...options,
-          commit: options.revalidateCommit ?? options.commit,
-          force: true,
-        })
+        if (!isWorkspacePayloadFresh(cacheKey) || options.refreshRootAssets) {
+          void loadProjectContents(projectId, path, {
+            ...options,
+            commit: options.revalidateCommit ?? options.commit,
+            force: true,
+          })
+        }
         return cached
       }
     }
@@ -409,6 +428,7 @@ export function useProjectBrowser({
   return {
     projectContents,
     projectPath,
+    loadedProjectId,
     projectBreadcrumbs,
     projectFolderContext,
     artistWorkspaceRoot,
@@ -453,6 +473,7 @@ export function useProjectBrowser({
     getParentProjectPath,
     openFileFromProject,
     applyProjectContentsSnapshot,
+    resetLoadedProjectContents,
     getProjectContentsAbortController: () => browserSession.getAbortController?.(),
   }
 }

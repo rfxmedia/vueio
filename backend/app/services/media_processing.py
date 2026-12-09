@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -249,6 +250,10 @@ class MediaProcess:
         else:
             cmd = build_command(self.source, self.target, self.recipe, self.device, input_streams=self.input_streams,
                                 cuda_inputs=self.cuda_inputs)
+            if os.name == 'posix':
+                nice = shutil.which('nice')
+                if nice:
+                    cmd = [nice, '-n', '10', *cmd]
             self.process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                             stderr=subprocess.STDOUT, text=True, bufsize=1,
                                             env=cuda_environment(self.device) if self.cuda_inputs else None)

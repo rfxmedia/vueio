@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
@@ -13,6 +14,7 @@ from app.db import get_db
 
 router = APIRouter(tags=['health'])
 settings = get_settings()
+BOOT_ID = uuid.uuid4().hex[:12]
 
 
 @router.get('/api/health/live')
@@ -31,4 +33,4 @@ def readiness(db: Session = Depends(get_db)):
         data_dir_ready = False
     if not data_dir_ready:
         return JSONResponse(status_code=503, content={'status': 'not_ready'})
-    return {'status': 'ready'}
+    return {'status': 'ready', 'version': settings.VUEIO_VERSION, 'boot_id': BOOT_ID}

@@ -125,9 +125,9 @@ export function useVoiceNoteRecorder() {
     levels.value = Array.from({ length: LEVEL_BAR_COUNT }, () => 0.08)
   }
 
-  // The meter renders 16 bars; feeding it faster than ~20Hz just re-renders
-  // the comments panel per animation frame for no visible gain.
-  const LEVEL_UPDATE_INTERVAL_MS = 50
+  // The meter renders 12 bars with a 90ms height transition; ~13Hz is smooth
+  // without thrashing layout or reactive consumers.
+  const LEVEL_UPDATE_INTERVAL_MS = 75
   let levelBins = null
   let lastLevelUpdate = 0
 
@@ -248,9 +248,13 @@ export function useVoiceNoteRecorder() {
       mediaRecorder.start(1000)
       updateLevels()
       timer = window.setInterval(() => {
-        elapsedSeconds.value = Math.min(MAX_DURATION_SECONDS, (Date.now() - startedAt) / 1000)
-        if (elapsedSeconds.value >= MAX_DURATION_SECONDS) void stopRecording()
-      }, 100)
+        const rawElapsed = (Date.now() - startedAt) / 1000
+        const wholeSeconds = Math.min(MAX_DURATION_SECONDS, Math.floor(rawElapsed))
+        if (elapsedSeconds.value !== wholeSeconds) {
+          elapsedSeconds.value = wholeSeconds
+        }
+        if (rawElapsed >= MAX_DURATION_SECONDS) void stopRecording()
+      }, 250)
       return true
     } catch (error) {
       activeRecordingId += 1

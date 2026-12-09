@@ -5,14 +5,12 @@ from pathlib import Path
 from typing import Optional
 
 from limits import parse
-from pydantic import field_validator, model_validator
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     MEDIA_ROOT: Path = Path('/media')
-    PROJECTS_ROOT: Optional[Path] = None
-    ARCHIVE_ROOT: Optional[Path] = None
     PROJECT_STORAGE_ROOTS: str = ''
     DATA_DIR: Path = Path('./data')
     DATABASE_URL: Optional[str] = None
@@ -69,7 +67,6 @@ class Settings(BaseSettings):
     PROJECT_FILE_MODE: str = '0666'
     TRANSCODE_RESOLUTION: str = '1080'
     TRANSCODE_CACHE_MAX_BYTES: int = 250 * 1024 * 1024 * 1024
-    USE_HARDWARE_ACCEL: bool = False
     SEARCH_INDEX_TTL_SECONDS: int = 180
     SEARCH_INDEX_MAX_FILES: int = 25000
     PACKAGE_SYNC_MAX_BYTES: int = 250 * 1024 * 1024 * 1024
@@ -79,13 +76,6 @@ class Settings(BaseSettings):
     PACKAGE_SYNC_MAX_ACTIVE_BUILDS: int = 1
 
     model_config = SettingsConfigDict(env_file='.env', case_sensitive=True)
-
-    @field_validator('PROJECTS_ROOT', 'ARCHIVE_ROOT', mode='before')
-    @classmethod
-    def normalize_optional_storage_roots(cls, value):
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
 
     @model_validator(mode='after')
     def validate_release_limits(self):

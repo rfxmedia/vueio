@@ -26,6 +26,7 @@
 
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { isCanceledRequest } from '../../lib/api'
 import {
   clearThumbnailState,
   getThumbnailState,
@@ -35,6 +36,9 @@ import {
   subscribeToThumbnailVisibility,
 } from './mediaThumbnailProbe'
 import { modelThumbnailSource, requestModelThumbnail, watchModelThumbnails } from '../../lib/modelThumbnails'
+
+const RETRY_DELAYS_MS = [1500, 2500, 4000, 6000, 10000, 15000, 15000, 15000]
+const MAX_IMAGE_RELOADS = 2
 
 const props = defineProps({
   src: { type: String, default: '' },
@@ -54,10 +58,12 @@ const isReady = ref(false)
 const isFailed = ref(false)
 const thumbnailRoot = ref(null)
 let refreshTimer = null
+let probeController = null
 let requestToken = 0
 let isObserved = false
 let isDocumentVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
-let retryDelayMs = Math.max(400, props.pollMs || 1500)
+let retryCount = 0
+let imgReloadToken = 0
 let visibleEmittedSrc = ''
 let stopObserving = null
 let stopVisibilitySubscription = null
@@ -70,25 +76,101 @@ function clearRefreshTimer() {
   refreshTimer = null
 }
 
-function canProbe() {
+function abortActiveProbe() {
+  if (!probeController) return
+  probeController.abort()
+  probeController = null
+}
+
+function canLoad() {
   return isObserved && isDocumentVisible
+}
+
+function withRetryToken(src, attempt) {
+  if (!src || !attempt) return src
+  const separator = src.includes('?') ? '&' : '?'
+  return `${src}${separator}_r=${attempt}`
+}
+
+function handleUnavailable(src) {
+  isPending.value = false
+  isReady.value = false
+  resolvedSrc.value = ''
+  if (props.model) {
+    isFailed.value = false
+    releaseModelThumbnail()
+    releaseModelThumbnail = requestModelThumbnail(src)
+    return
+  }
+  isFailed.value = true
 }
 
 function scheduleRetry() {
   clearRefreshTimer()
-  if (!canProbe() || !props.pollPending) return
-  const delay = retryDelayMs
+  if (!canLoad() || !props.pollPending) return
+  if (retryCount >= RETRY_DELAYS_MS.length) {
+    isPending.value = false
+    isFailed.value = true
+    return
+  }
+  const baseDelay = RETRY_DELAYS_MS[retryCount]
+  const delay = retryCount === 0 && props.pollMs ? Math.max(400, props.pollMs) : baseDelay
+  retryCount += 1
   refreshTimer = setTimeout(() => {
-    if (!canProbe()) return
-    retryDelayMs = Math.min(delay * 2, 15000)
-    refreshSource(props.src, { forceProbe: true })
+    refreshTimer = null
+    if (!canLoad() || !props.src) return
+    void probeSource(props.src)
   }, delay)
 }
 
-async function refreshSource(src, { forceProbe = false } = {}) {
+async function probeSource(src) {
   clearRefreshTimer()
+  abortActiveProbe()
+  if (!src || !canLoad()) return
+
+  const token = ++requestToken
+  const controller = new AbortController()
+  probeController = controller
+
+  try {
+    const { state } = await probeThumbnail(src, { signal: controller.signal })
+    if (token !== requestToken || controller.signal.aborted) return
+
+    if (state === 'pending') {
+      resolvedSrc.value = ''
+      isReady.value = false
+      isFailed.value = false
+      isPending.value = props.pollPending
+      if (props.pollPending) scheduleRetry()
+      return
+    }
+
+    if (state === 'ready') {
+      if (imgReloadToken >= MAX_IMAGE_RELOADS) {
+        setThumbnailState(src, 'unavailable')
+        handleUnavailable(src)
+        return
+      }
+      isPending.value = false
+      isFailed.value = false
+      imgReloadToken += 1
+      resolvedSrc.value = withRetryToken(src, imgReloadToken)
+      return
+    }
+
+    handleUnavailable(src)
+  } catch (error) {
+    if (token !== requestToken || isCanceledRequest(error, controller.signal)) return
+    handleUnavailable(src)
+  } finally {
+    if (probeController === controller) probeController = null
+  }
+}
+
+function refreshSource(src, { forceReload = false } = {}) {
+  clearRefreshTimer()
+  abortActiveProbe()
   requestToken += 1
-  const token = requestToken
 
   if (!src) {
     resolvedSrc.value = ''
@@ -98,7 +180,7 @@ async function refreshSource(src, { forceProbe = false } = {}) {
     return
   }
 
-  const cachedState = getThumbnailState(src)
+  const cachedState = forceReload ? undefined : getThumbnailState(src)
   if (cachedState === 'ready') {
     isFailed.value = false
     isPending.value = false
@@ -107,47 +189,52 @@ async function refreshSource(src, { forceProbe = false } = {}) {
     return
   }
 
-  resolvedSrc.value = ''
-  isFailed.value = false
-  isPending.value = false
-  isReady.value = false
+  if (cachedState === 'unavailable') {
+    if (props.model) {
+      isPending.value = false
+      isReady.value = false
+      isFailed.value = false
+      resolvedSrc.value = ''
+      if (canLoad()) {
+        releaseModelThumbnail()
+        releaseModelThumbnail = requestModelThumbnail(src)
+      }
+      return
+    }
+    resolvedSrc.value = ''
+    isPending.value = false
+    isReady.value = false
+    isFailed.value = true
+    return
+  }
 
   // Do not assign an image URL until the thumbnail is near the viewport.
   // Native lazy loading is retained as a second browser-level safeguard.
-  if (!canProbe()) return
-
-  if (cachedState === 'pending' && !forceProbe) {
+  if (!canLoad()) {
     resolvedSrc.value = ''
-    isPending.value = props.pollPending
+    isPending.value = false
     isReady.value = false
+    isFailed.value = false
+    return
+  }
+
+  if (cachedState === 'pending') {
+    resolvedSrc.value = ''
+    isFailed.value = false
+    isReady.value = false
+    isPending.value = props.pollPending
     if (props.pollPending) scheduleRetry()
     return
   }
 
-  isPending.value = true
-
-  try {
-    const state = await probeThumbnail(src)
-    if (token !== requestToken) return
-    const pending = state === 'pending'
-    isPending.value = pending && props.pollPending
-    if (pending) {
-      resolvedSrc.value = ''
-      isReady.value = false
-    } else {
-      resolvedSrc.value = src
-    }
-    if (pending && props.pollPending) {
-      scheduleRetry()
-    }
-  } catch {
-    if (token !== requestToken) return
-    isPending.value = false
-    isFailed.value = false
-    if (props.model) {
-      releaseModelThumbnail()
-      releaseModelThumbnail = requestModelThumbnail(src)
-    }
+  isFailed.value = false
+  isPending.value = false
+  isReady.value = false
+  if (forceReload) {
+    imgReloadToken += 1
+    resolvedSrc.value = withRetryToken(src, imgReloadToken)
+  } else {
+    resolvedSrc.value = src
   }
 }
 
@@ -155,13 +242,15 @@ async function refreshSource(src, { forceProbe = false } = {}) {
 function modelThumbnailPublished(source) {
   if (isReady.value || !props.src || (source && source !== modelThumbnailSource(props.src))) return
   clearThumbnailState(props.src)
-  refreshSource(props.src, { forceProbe: true })
+  retryCount = 0
+  refreshSource(props.src, { forceReload: true })
 }
 
 function handleIntersection(intersecting) {
   isObserved = intersecting
   if (!intersecting) {
     clearRefreshTimer()
+    abortActiveProbe()
     releaseModelThumbnail()
     return
   }
@@ -169,7 +258,7 @@ function handleIntersection(intersecting) {
     visibleEmittedSrc = props.src
     emit('visible', props.src)
   }
-  if (isReady.value && resolvedSrc.value === props.src) return
+  if (isReady.value && resolvedSrc.value) return
   refreshSource(props.src)
 }
 
@@ -177,31 +266,40 @@ function handleVisibilityChange(visible) {
   isDocumentVisible = visible
   if (!visible) {
     clearRefreshTimer()
+    abortActiveProbe()
     return
   }
-  if (isObserved) refreshSource(props.src)
+  if (isObserved && !isReady.value && !isFailed.value && props.src) {
+    if (getThumbnailState(props.src) === 'pending') void probeSource(props.src)
+    else refreshSource(props.src)
+  }
 }
 
 function handleImageLoad() {
-  if (!props.src || isPending.value) return
+  if (!props.src) return
   setThumbnailState(props.src, 'ready')
+  retryCount = 0
+  isPending.value = false
   isReady.value = true
   isFailed.value = false
 }
 
 function handleImageError() {
-  if (isPending.value) return
-  if (props.src) clearThumbnailState(props.src)
+  if (!props.src) return
+  clearThumbnailState(props.src)
   resolvedSrc.value = ''
   isReady.value = false
-  isFailed.value = true
+  if (!canLoad()) return
+  void probeSource(props.src)
 }
 
 watch(() => props.src, (next) => {
   releaseModelThumbnail()
   requestToken += 1
   clearRefreshTimer()
-  retryDelayMs = Math.max(400, props.pollMs || 1500)
+  abortActiveProbe()
+  retryCount = 0
+  imgReloadToken = 0
   visibleEmittedSrc = ''
   isReady.value = false
   refreshSource(next)
@@ -216,6 +314,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   requestToken += 1
   clearRefreshTimer()
+  abortActiveProbe()
   stopObserving?.()
   stopVisibilitySubscription?.()
   stopWatchingModels?.()

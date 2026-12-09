@@ -6,6 +6,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Cookie, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.db import get_db
@@ -180,10 +181,14 @@ async def upload_identity_logo(file: UploadFile = File(...), vueio_session: str 
     The image must be 2 MiB or smaller. It replaces the old logo, and the server
     deletes the old logo file.
     """
-    user = _require_admin_session(vueio_session)
+    user = await run_in_threadpool(_require_admin_session, vueio_session)
     upload_name = await store_team_logo_upload(file)
-    record = set_team_logo(db, upload_name, updated_by=user.get('id') or user.get('username'))
-    return serialize_app_identity(record)
+
+    def _save_logo():
+        record = set_team_logo(db, upload_name, updated_by=user.get('id') or user.get('username'))
+        return serialize_app_identity(record)
+
+    return await run_in_threadpool(_save_logo)
 
 
 @router.post('/api/admin/identity/logo/select', summary='Set team logo from storage')
@@ -369,77 +374,6 @@ def delete_admin_agent_key(key_id: str, vueio_session: str | None = Cookie(None)
     _require_admin_person(vueio_session)
     delete_agent_key(db, key_id)
     return {'status': 'deleted', 'id': key_id}
-
-
-@router.get('/api/admin/system-health')
-def system_health(vueio_session: str | None = Cookie(None)):
-    _require_admin_session(vueio_session)
-
-    import os
-    import shutil
-
-    result = {}
-    try:
-        with open('/proc/uptime') as handle:
-            uptime_secs = float(handle.read().split()[0])
-            result['uptime_seconds'] = int(uptime_secs)
-            days = int(uptime_secs // 86400)
-            hours = int((uptime_secs % 86400) // 3600)
-            result['uptime_human'] = f'{days}d {hours}h' if days else f'{hours}h'
-    except Exception:
-        result['uptime_human'] = '—'
-
-    try:
-        with open('/proc/loadavg') as handle:
-            parts = handle.read().split()
-            result['load_1m'] = float(parts[0])
-            result['load_5m'] = float(parts[1])
-            result['load_15m'] = float(parts[2])
-        result['cpu_count'] = os.cpu_count() or 1
-        result['cpu_percent'] = round(result['load_1m'] / result['cpu_count'] * 100, 1)
-    except Exception:
-        result['cpu_percent'] = 0
-        result['cpu_count'] = 1
-
-    try:
-        meminfo = {}
-        with open('/proc/meminfo') as handle:
-            for line in handle:
-                if ':' in line:
-                    key, value = line.split(':', 1)
-                    meminfo[key.strip()] = int(value.strip().split()[0])
-        total = meminfo.get('MemTotal', 0)
-        available = meminfo.get('MemAvailable', meminfo.get('MemFree', 0))
-        used = total - available
-        result['mem_total_gb'] = round(total / 1024 / 1024, 1)
-        result['mem_used_gb'] = round(used / 1024 / 1024, 1)
-        result['mem_percent'] = round(used / total * 100, 1) if total else 0
-    except Exception:
-        result['mem_total_gb'] = 0
-        result['mem_used_gb'] = 0
-        result['mem_percent'] = 0
-
-    try:
-        disk = shutil.disk_usage('/app/data')
-        result['disk_total_gb'] = round(disk.total / 1024**3, 1)
-        result['disk_used_gb'] = round(disk.used / 1024**3, 1)
-        result['disk_free_gb'] = round(disk.free / 1024**3, 1)
-        result['disk_percent'] = round(disk.used / disk.total * 100, 1) if disk.total else 0
-    except Exception:
-        result['disk_total_gb'] = 0
-        result['disk_used_gb'] = 0
-        result['disk_free_gb'] = 0
-        result['disk_percent'] = 0
-
-    result['engine_status'] = 'running'
-    try:
-        db_path = settings.database_dir / 'vueio.db'
-        if db_path.exists():
-            result['db_size_mb'] = round(db_path.stat().st_size / 1024 / 1024, 1)
-    except Exception:
-        pass
-
-    return result
 
 
 @router.get('/api/admin/update-status')

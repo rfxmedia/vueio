@@ -54,7 +54,25 @@ class SharedMediaPolicy:
     def resolve(self, ref: ContentRef, *, purpose: str) -> ResolvedContent:
         requested = self.normalize_request_path(ref.path or self.share.path or '', allow_empty=True)
         full_path, cache_key = resolve_shared_media_target(self.share, requested, db=self.db, media_asset_id=ref.media_asset_id)
-        payload = build_shared_file_info_payload(self.share, requested, self.db, media_asset_id=ref.media_asset_id)
+        if purpose != 'metadata':
+            return ResolvedContent(
+                ref,
+                full_path,
+                bool(full_path and full_path.exists()),
+                cache_key,
+                None,
+                media_asset_id=ref.media_asset_id,
+                canonical_path=requested,
+                physical_root=None,
+                payload=None,
+            )
+        payload = build_shared_file_info_payload(
+            self.share,
+            requested,
+            self.db,
+            media_asset_id=ref.media_asset_id,
+            resolved_target=(full_path, cache_key),
+        )
         return ResolvedContent(
             ref,
             full_path,
@@ -90,7 +108,13 @@ class SharedProjectPolicy:
 
     def resolve(self, ref: ContentRef, *, purpose: str) -> ResolvedContent:
         if ref.media_asset_id or ref.shot_version_id:
-            return resolve_horizons_object_share(self.share, self.db, asset_id=ref.media_asset_id, version_id=ref.shot_version_id)
+            return resolve_horizons_object_share(
+                self.share,
+                self.db,
+                asset_id=ref.media_asset_id,
+                version_id=ref.shot_version_id,
+                include_metadata=(purpose == 'metadata'),
+            )
         return SharedMediaPolicy(self.db, self.share).resolve(ref, purpose=purpose)
 
     def assert_can_zip_roots(self, raw_paths: list[str]) -> list[ContentRef]:

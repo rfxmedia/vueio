@@ -9,7 +9,6 @@ from fastapi import Request
 from sqlalchemy.orm import Session
 
 from app.models import DownloadEvent
-from app.services.history_retention import prune_persistent_history
 
 
 DOWNLOAD_EVENT_LIMIT_DEFAULT = 100
@@ -143,7 +142,6 @@ def create_download_event(
         except Exception:
             pass
 
-    prune_persistent_history(db, now=now)
     db.commit()
     db.refresh(event)
     return event

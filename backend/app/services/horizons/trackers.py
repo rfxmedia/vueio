@@ -136,17 +136,49 @@ def get_horizon_tracker_for_share(db: Session, share: ShareLink) -> HorizonTrack
     return get_horizon_tracker_by_ref(db, share.project_id, share.tracker_name)
 
 
-def serialize_horizon_tracker_summary(db: Session, tracker: HorizonTracker, user: dict | None = None, access_role: str | None = None) -> dict:
-    from .shots import list_visible_horizon_shots
+def visible_horizon_tracker_shot_counts(
+    db: Session,
+    project_id: str,
+    *,
+    user: dict | None = None,
+    access_role: str | None = None,
+) -> dict[str, int]:
+    from .shots import visible_horizon_shots_query
 
-    visible_shots = list_visible_horizon_shots(db, tracker.project_id, tracker_id=tracker.id, user=user, access_role=access_role)
+    rows = (
+        visible_horizon_shots_query(db, project_id, user=user, access_role=access_role)
+        .with_entities(HorizonShot.tracker_id, func.count(HorizonShot.id))
+        .group_by(HorizonShot.tracker_id)
+        .all()
+    )
+    return {tracker_id: int(count or 0) for tracker_id, count in rows}
+
+
+def serialize_horizon_tracker_summary(
+    db: Session,
+    tracker: HorizonTracker,
+    user: dict | None = None,
+    access_role: str | None = None,
+    *,
+    shot_count: int | None = None,
+) -> dict:
+    if shot_count is None:
+        from .shots import visible_horizon_shots_query
+
+        shot_count = visible_horizon_shots_query(
+            db,
+            tracker.project_id,
+            tracker_id=tracker.id,
+            user=user,
+            access_role=access_role,
+        ).count()
     return {
         'id': tracker.id,
         'slug': tracker.slug,
         'name': tracker.name,
         'description': tracker.description or '',
         'settings': tracker_settings_for(tracker),
-        'shot_count': len(visible_shots),
+        'shot_count': int(shot_count),
         'created_at': tracker.created_at,
         'updated_at': tracker.updated_at,
         'last_activity_at': getattr(tracker, 'last_activity_at', tracker.updated_at or tracker.created_at),
@@ -171,10 +203,19 @@ def build_tracker_content_item(tracker: HorizonTracker, shots: list[HorizonShot]
     }
 
 
-def serialize_horizon_shot_version_media(version: HorizonShotVersion, asset: MediaAsset | None = None) -> dict:
+def serialize_horizon_shot_version_media(
+    version: HorizonShotVersion,
+    asset: MediaAsset | None = None,
+    *,
+    exists: bool | None = None,
+) -> dict:
     file_path = asset.file_path if asset else None
     ext = Path(file_path).suffix.lower() if file_path else ''
-    exists = bool(asset and asset.unavailable_at is None)
+    resolved_exists = (
+        bool(asset and asset.unavailable_at is None)
+        if exists is None
+        else bool(exists and asset and asset.unavailable_at is None)
+    )
     return attach_canonical_media_identity({
         'id': version.id,
         'version': version.label,
@@ -188,7 +229,7 @@ def serialize_horizon_shot_version_media(version: HorizonShotVersion, asset: Med
         'created_by': version.created_by,
         'created_at': version.created_at,
         'updated_at': version.updated_at,
-        'exists': exists,
+        'exists': resolved_exists,
         'unavailable_at': asset.unavailable_at if asset else None,
         'unavailable_reason': asset.unavailable_reason if asset else 'deleted',
         'needs_transcode': bool(file_path and ext not in MODEL_EXTENSIONS and needs_transcode(Path(file_path))),
@@ -226,21 +267,39 @@ def _serialize_horizon_versions_by_shot(
         for version in shot_versions
         if version.media_asset_id
     }
-    asset_map = {}
+    asset_map: dict[str, MediaAsset] = {}
+    asset_exists: dict[str, bool] = {}
     if asset_ids:
         asset_map = {
             asset.id: asset
             for asset in db.query(MediaAsset).filter(MediaAsset.id.in_(asset_ids)).all()
         }
         from app.services.media_resolution import resolve_media_asset_path
+        from app.services.projects import resolve_horizon_project_root
 
+        project_root = (
+            resolve_horizon_project_root(db, project_id)
+            if any(asset.storage_scope != 'media_root' for asset in asset_map.values())
+            else None
+        )
         for asset in asset_map.values():
-            resolve_media_asset_path(asset, project_id=project_id, db=db)
+            full_path, _cache_key, _scope = resolve_media_asset_path(
+                asset,
+                project_id=project_id,
+                db=db,
+                project_root=project_root,
+                validate_source=False,
+            )
+            asset_exists[asset.id] = bool(full_path is not None and full_path.is_file())
     shot_extras, version_extras, plate_names = serialize_tracker_extras(db, shots, versions_by_shot, asset_map, share=share)
     serialized = {
         shot_id: [
             {
-                **serialize_horizon_shot_version_media(version, asset_map.get(version.media_asset_id)),
+                **serialize_horizon_shot_version_media(
+                    version,
+                    asset_map.get(version.media_asset_id),
+                    exists=asset_exists.get(version.media_asset_id),
+                ),
                 'download_name': plate_names.get(version.id),
                 'extras': version_extras.get(version.id, []),
             }
@@ -370,7 +429,13 @@ def _build_horizon_tracker_stats_payload(
 
     from app.services.media_metadata import get_cached_video_info
     from app.services.media_resolution import resolve_media_asset_path
+    from app.services.projects import resolve_horizon_project_root
 
+    project_root = (
+        resolve_horizon_project_root(db, tracker.project_id)
+        if any(asset.storage_scope != 'media_root' for asset in asset_map.values())
+        else None
+    )
     media_info_cache: dict[str, dict] = {}
     total_duration = 0.0
     total_frames = 0
@@ -390,7 +455,12 @@ def _build_horizon_tracker_stats_payload(
         if asset is None:
             continue
         if asset_id not in media_info_cache:
-            full_path, _cache_key, _storage_scope = resolve_media_asset_path(asset, project_id=tracker.project_id, db=db)
+            full_path, _cache_key, _storage_scope = resolve_media_asset_path(
+                asset,
+                project_id=tracker.project_id,
+                db=db,
+                project_root=project_root,
+            )
             if not full_path or not full_path.exists() or not full_path.is_file():
                 media_info_cache[asset_id] = {'duration': 0, 'frames': 0}
             else:
@@ -445,10 +515,70 @@ def _deserialize_horizon_tracker_stats(tracker: HorizonTracker) -> dict | None:
     return data
 
 
-def refresh_horizon_tracker_stats_cache(db: Session, tracker: HorizonTracker, *, commit: bool = True) -> dict:
+def refresh_horizon_tracker_stats_cache(
+    db: Session,
+    tracker: HorizonTracker,
+    *,
+    commit: bool = True,
+    recompute_duration: bool = True,
+) -> dict:
     from .shots import list_visible_horizon_shots
 
     tracker_record = tracker
+    if not recompute_duration:
+        cached = _deserialize_horizon_tracker_stats(tracker_record)
+        if cached is not None:
+            status_rows = (
+                db.query(HorizonShot.status, func.count(HorizonShot.id))
+                .filter(HorizonShot.project_id == tracker_record.project_id)
+                .filter(HorizonShot.tracker_id == tracker_record.id)
+                .filter(HorizonShot.archived_at.is_(None))
+                .group_by(HorizonShot.status)
+                .all()
+            )
+            status_counts = {status: 0 for status in SHOT_STATUS_ORDER}
+            total_shots = 0
+            for status, count in status_rows:
+                count_int = int(count or 0)
+                status_counts[status] = count_int
+                total_shots += count_int
+            total_versions = int(
+                db.query(func.count(HorizonShotVersion.id))
+                .join(HorizonShot, HorizonShot.id == HorizonShotVersion.shot_id)
+                .filter(HorizonShotVersion.project_id == tracker_record.project_id)
+                .filter(HorizonShot.project_id == tracker_record.project_id)
+                .filter(HorizonShot.tracker_id == tracker_record.id)
+                .filter(HorizonShot.archived_at.is_(None))
+                .scalar()
+                or 0
+            )
+            now = time.time()
+            stats = {
+                'totalDuration': cached.get('totalDuration', 0.0),
+                'totalFrames': cached.get('totalFrames', 0),
+                'totalShots': total_shots,
+                'totalVersions': total_versions,
+                'averageVersionsPerShot': round(total_versions / total_shots, 2) if total_shots else 0.0,
+                'averageShotDuration': cached.get('averageShotDuration', 0.0),
+                'statusBreakdown': [
+                    {
+                        'status': status,
+                        'label': SHOT_STATUS_LABELS.get(status, status.replace('_', ' ').title()),
+                        'count': status_counts.get(status, 0),
+                    }
+                    for status in SHOT_STATUS_ORDER
+                ],
+                'doneShots': status_counts.get('done', 0),
+                'computed_at': now,
+            }
+            tracker_record.stats_json = json.dumps(stats)
+            tracker_record.stats_updated_at = now
+            db.add(tracker_record)
+            if commit:
+                db.commit()
+                db.refresh(tracker_record)
+            return stats
+
     shots = list_visible_horizon_shots(db, tracker_record.project_id, tracker_id=tracker_record.id)
     stats = _build_horizon_tracker_stats_payload(db, tracker_record, shots)
     tracker_record.stats_json = json.dumps(stats)

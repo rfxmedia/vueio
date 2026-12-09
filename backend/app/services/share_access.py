@@ -25,7 +25,7 @@ from app.services.media_assets import attach_canonical_media_identity, merge_med
 from app.services.media_resolution import get_media_cache_identity, resolve_media_asset_path, resolve_media_target, resolve_project_content_target, resolve_project_link_target
 from app.services.project_links import find_link_target, join_rel_path, linked_virtual_paths_for_source, link_storage_scope, merge_linked_path_metadata
 from app.services.projects import get_project_dir, load_project, load_project_links
-from app.services.uploads import UPLOAD_SCOPE_PROJECT, UPLOAD_SCOPE_SHARED, get_latest_upload_metadata
+from app.services.uploads import UPLOAD_SCOPE_PROJECT, UPLOAD_SCOPE_SHARED, get_latest_upload_metadata, normalize_upload_rel_path
 
 _NO_SHARE_REQUEST = object()
 _request_share_access_token: ContextVar[str | None | object] = ContextVar(
@@ -351,29 +351,78 @@ def _require_shared_horizon_project(share: ShareLink, db: Session | None):
     return get_horizon_project(db, share.project_id)
 
 
-def build_project_file_info_payload(project_id: str, requested_path: str, full_path: Path | None, *, db: Session | None = None, storage_scope: str | None = None, asset=None, exists: bool = True) -> dict:
+def batch_unique_shot_version_ids(db: Session, project_id: str, asset_ids: Iterable[str]) -> dict[str, str | None]:
+    unique_ids = list(dict.fromkeys(str(asset_id) for asset_id in asset_ids if asset_id))
+    if not unique_ids:
+        return {}
+    counts: dict[str, int] = {}
+    first_version: dict[str, str] = {}
+    chunk_size = 500
+    for start in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[start:start + chunk_size]
+        rows = (
+            db.query(HorizonShotVersion.media_asset_id, HorizonShotVersion.id)
+            .filter(HorizonShotVersion.project_id == project_id)
+            .filter(HorizonShotVersion.media_asset_id.in_(chunk))
+            .order_by(HorizonShotVersion.updated_at.desc(), HorizonShotVersion.created_at.desc(), HorizonShotVersion.id.asc())
+            .all()
+        )
+        for asset_id, version_id in rows:
+            if not asset_id:
+                continue
+            counts[asset_id] = counts.get(asset_id, 0) + 1
+            first_version.setdefault(asset_id, version_id)
+    return {asset_id: (first_version[asset_id] if counts.get(asset_id) == 1 else None) for asset_id in unique_ids}
+
+
+def build_project_file_info_payload(
+    project_id: str,
+    requested_path: str,
+    full_path: Path | None,
+    *,
+    db: Session | None = None,
+    storage_scope: str | None = None,
+    asset=None,
+    exists: bool = True,
+    upload_metadata_by_path: dict[str, dict] | None = None,
+    unique_shot_version_by_asset_id: dict[str, str | None] | None = None,
+    project_links: list[dict] | None = None,
+    skip_asset_lookup: bool = False,
+) -> dict:
     resolved_asset = asset
     unique_shot_version_id = None
-    if resolved_asset is None and db is not None:
+    if resolved_asset is None and not skip_asset_lookup and db is not None:
         from app.services.horizons_fresh import get_horizon_media_asset_by_path
 
         resolved_asset = get_horizon_media_asset_by_path(db, project_id, requested_path)
 
     if resolved_asset is not None and db is not None:
-        from app.models import HorizonShotVersion
+        if unique_shot_version_by_asset_id is not None:
+            unique_shot_version_id = unique_shot_version_by_asset_id.get(resolved_asset.id)
+        else:
+            version_ids = [
+                version_id
+                for version_id, in (
+                    db.query(HorizonShotVersion.id)
+                    .filter(HorizonShotVersion.project_id == project_id)
+                    .filter(HorizonShotVersion.media_asset_id == resolved_asset.id)
+                    .order_by(HorizonShotVersion.updated_at.desc(), HorizonShotVersion.created_at.desc(), HorizonShotVersion.id.asc())
+                    .all()
+                )
+            ]
+            if len(version_ids) == 1:
+                unique_shot_version_id = version_ids[0]
 
-        version_ids = [
-            version_id
-            for version_id, in (
-                db.query(HorizonShotVersion.id)
-                .filter(HorizonShotVersion.project_id == project_id)
-                .filter(HorizonShotVersion.media_asset_id == resolved_asset.id)
-                .order_by(HorizonShotVersion.updated_at.desc(), HorizonShotVersion.created_at.desc(), HorizonShotVersion.id.asc())
-                .all()
-            )
-        ]
-        if len(version_ids) == 1:
-            unique_shot_version_id = version_ids[0]
+    def _upload_metadata() -> dict:
+        if upload_metadata_by_path is not None:
+            try:
+                normalized = normalize_upload_rel_path(requested_path, allow_empty=True)
+            except HTTPException:
+                return {}
+            return upload_metadata_by_path.get(normalized) or {}
+        if db is not None:
+            return get_latest_upload_metadata(db, scope_type=UPLOAD_SCOPE_PROJECT, project_id=project_id, final_path=requested_path) or {}
+        return {}
 
     if full_path and full_path.exists():
         metadata = build_file_metadata(
@@ -386,11 +435,11 @@ def build_project_file_info_payload(project_id: str, requested_path: str, full_p
         )
         if resolved_asset:
             payload = merge_media_asset_metadata(metadata, resolved_asset, shot_version_id=unique_shot_version_id)
-            if db is not None:
-                payload.update(get_latest_upload_metadata(db, scope_type=UPLOAD_SCOPE_PROJECT, project_id=project_id, final_path=requested_path) or {})
+            payload.update(_upload_metadata())
             return payload
 
-        match = find_link_target(load_project_links(project_id).get('links', []), requested_path)
+        links_list = project_links if project_links is not None else load_project_links(project_id).get('links', [])
+        match = find_link_target(links_list, requested_path)
         if match:
             link, suffix = match
             source_path = str(link.get('source_path') or '').strip()
@@ -410,19 +459,16 @@ def build_project_file_info_payload(project_id: str, requested_path: str, full_p
                 ),
                 media_asset_id=linked_asset.id if linked_asset else None,
             )
-            if db is not None:
-                payload.update(get_latest_upload_metadata(db, scope_type=UPLOAD_SCOPE_PROJECT, project_id=project_id, final_path=requested_path) or {})
+            payload.update(_upload_metadata())
             return payload
 
         if storage_scope:
             payload = merge_storage_scope_metadata(metadata, storage_scope)
-            if db is not None:
-                payload.update(get_latest_upload_metadata(db, scope_type=UPLOAD_SCOPE_PROJECT, project_id=project_id, final_path=requested_path) or {})
+            payload.update(_upload_metadata())
             return payload
 
         payload = attach_canonical_media_identity(metadata)
-        if db is not None:
-            payload.update(get_latest_upload_metadata(db, scope_type=UPLOAD_SCOPE_PROJECT, project_id=project_id, final_path=requested_path) or {})
+        payload.update(_upload_metadata())
         return payload
 
     if resolved_asset:
@@ -445,14 +491,20 @@ def build_project_file_info_payload(project_id: str, requested_path: str, full_p
             'duration_formatted': '',
             'needs_transcode': ext in VIDEO_EXTENSIONS,
         }, resolved_asset, exists=exists, shot_version_id=unique_shot_version_id)
-        if db is not None:
-            payload.update(get_latest_upload_metadata(db, scope_type=UPLOAD_SCOPE_PROJECT, project_id=project_id, final_path=requested_path) or {})
+        payload.update(_upload_metadata())
         return payload
 
     raise HTTPException(status_code=404, detail='File not found')
 
 
-def build_shared_file_info_payload(share: ShareLink, path: str, db: Session, *, media_asset_id: str | None = None) -> dict:
+def build_shared_file_info_payload(
+    share: ShareLink,
+    path: str,
+    db: Session,
+    *,
+    media_asset_id: str | None = None,
+    resolved_target: tuple[Path, str] | None = None,
+) -> dict:
     requested_path = normalize_virtual_path(path or share.path or '', allow_empty=True)
     resolved_asset_id = media_asset_id or share.media_asset_id
     bound_asset = db.query(MediaAsset).filter(MediaAsset.id == resolved_asset_id).first() if resolved_asset_id else None
@@ -464,7 +516,10 @@ def build_shared_file_info_payload(share: ShareLink, path: str, db: Session, *, 
         if asset is not None:
             raise HTTPException(status_code=409, detail='Horizons shared media objects must use explicit object routes')
 
-    full_path, _cache_key = resolve_shared_media_target(share, requested_path, db=db, media_asset_id=media_asset_id)
+    if resolved_target is not None:
+        full_path, _cache_key = resolved_target
+    else:
+        full_path, _cache_key = resolve_shared_media_target(share, requested_path, db=db, media_asset_id=media_asset_id)
 
     if share.project_id and requested_path:
         if bound_asset:

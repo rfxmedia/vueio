@@ -7,10 +7,20 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 from fastapi import HTTPException
-from fastapi.responses import FileResponse
 
 from app.config import get_settings
-from app.services.media import DELIVERY_POSTER_WIDTH, THUMBNAIL_WIDTH, get_file_hash, queue_thumbnail_generation, thumbnail_placeholder_response
+from app.services.media import (
+    DELIVERY_POSTER_WIDTH,
+    GENERATED_IMAGE_PREVIEW_EXTENSIONS,
+    THUMBNAIL_WIDTH,
+    cached_file_response,
+    cached_image_media_type,
+    generate_image_thumbnail_pillow,
+    get_file_hash,
+    is_image,
+    queue_thumbnail_generation,
+    thumbnail_placeholder_response,
+)
 from app.services.projects import get_project_dir
 
 settings = get_settings()
@@ -109,27 +119,39 @@ def list_horizon_folder_thumbnail_paths(project_id: str) -> set[str]:
     return {str(path).strip('/') for path, record in folders.items() if str(path).strip('/') and isinstance(record, dict)}
 
 
+def entity_thumbnail_cache_control(request=None) -> str:
+    if request is not None and (request.query_params.get('v') or request.query_params.get('t')):
+        return 'private, max-age=31536000, immutable'
+    return 'private, max-age=3600'
+
+
 def build_horizon_entity_upload_name(project_id: str, entity_type: str, entity_path: str | None, original_filename: str | None) -> str:
     normalized_type, normalized_path = normalize_horizon_thumbnail_entity(entity_type, entity_path)
-    suffix = Path(original_filename or 'thumbnail.jpg').suffix.lower() or '.jpg'
-    if suffix not in {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'}:
-        suffix = '.jpg'
     entity_key = f'{project_id}:{normalized_type}:{normalized_path or "project"}'
     token = get_file_hash(entity_key)
-    return f'horizon-entity-thumb-{token}{suffix}'
+    return f'horizon-entity-thumb-{token}.webp'
 
 
 def get_horizon_entity_upload_path(upload_name: str) -> Path:
     return settings.thumbnail_dir / Path(upload_name).name
 
 
-def project_thumbnail_snapshot(project_id: str, identity: str, *, source: Path | None = None, cached: Path | None = None, poster: bool = False, queue_missing: bool = True):
+def project_thumbnail_snapshot(
+    project_id: str,
+    identity: str,
+    *,
+    request=None,
+    source: Path | None = None,
+    cached: Path | None = None,
+    poster: bool = False,
+    queue_missing: bool = True,
+):
     """A project cover belongs to app data, not to a movable media file or cache."""
     target = get_project_dir(project_id) / '.thumbnails' / f'{get_file_hash(identity)}-{int(poster)}.jpg'
     rendered = settings.thumbnail_dir / f'project-cover-{get_file_hash(project_id + ":" + identity)}-{int(poster)}.jpg'
-    headers = {'Cache-Control': 'private, no-cache'}
+    headers = {'Cache-Control': entity_thumbnail_cache_control(request)}
     if target.is_file() and target.stat().st_size:
-        return FileResponse(target, media_type='image/jpeg', headers=headers)
+        return cached_file_response(target, request=request, media_type=cached_image_media_type(target), headers=headers)
     if rendered.is_file() and rendered.stat().st_size:
         cached = rendered
     if cached and cached.is_file() and cached.stat().st_size:
@@ -145,13 +167,18 @@ def project_thumbnail_snapshot(project_id: str, identity: str, *, source: Path |
         finally:
             Path(temporary).unlink(missing_ok=True)
         if target.is_file():
-            return FileResponse(target, media_type='image/jpeg', headers=headers)
+            return cached_file_response(target, request=request, media_type=cached_image_media_type(target), headers=headers)
     if source and source.is_file():
+        width = DELIVERY_POSTER_WIDTH if poster else THUMBNAIL_WIDTH
+        if is_image(source) and source.suffix.lower() not in GENERATED_IMAGE_PREVIEW_EXTENSIONS:
+            quality = 84 if poster else 80
+            if generate_image_thumbnail_pillow(source, target, width=width, quality=quality) and target.is_file():
+                return cached_file_response(target, request=request, media_type=cached_image_media_type(target), headers=headers)
         if queue_missing:
             # Keep GPU helper output inside its existing cache-only boundary.
             # The completed frame is adopted into app data on the next request.
             rendered.parent.mkdir(parents=True, exist_ok=True)
-            queue_thumbnail_generation(source, rendered, width=DELIVERY_POSTER_WIDTH if poster else THUMBNAIL_WIDTH)
+            queue_thumbnail_generation(source, rendered, width=width)
         return thumbnail_placeholder_response()
     if source is not None:
         raise HTTPException(status_code=404, detail='Thumbnail source not found')

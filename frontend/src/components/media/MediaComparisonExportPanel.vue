@@ -114,8 +114,9 @@ v-for="layout in layouts" :key="layout.value" type="button" class="v-view-toggle
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import api, { getApiErrorMessage } from '../../lib/api'
+import api, { getApiErrorMessage, isCanceledRequest } from '../../lib/api'
 import { createExportArtwork, exportFrameCount, exportGeometry, exportTiming, loadLogo } from '../../lib/comparisonExport'
+import { useDocumentVisible } from '../../composables/useDocumentVisible'
 import { useSessionAuthStore } from '../../ownership/sessionAuth'
 import VSwitch from '../primitives/VSwitch.vue'
 
@@ -142,10 +143,13 @@ const layouts = [{ value: 'wipe', label: 'Wipe' }, { value: 'side-by-side', labe
 const corners = ['top-left', 'top-right', 'bottom-left', 'bottom-right'].map(value => ({ value, label: value.replace('-', ' ').replace(/^./, c => c.toUpperCase()) }))
 const userKey = currentUser.value?.id
 const preferenceKey = userKey ? `vueio:comparison-export:${userKey}` : null
+const documentVisible = useDocumentVisible()
+const POLL_RETRY_DELAYS_MS = [1500, 3000, 6000, 10000]
 // Keep the composition open if this job's request fails. Its own retry/cancel
 // controls handle recovery instead of reloading the whole media viewer.
 const requestConfig = { skipConnectionRecovery: true }
 let logo = null, artwork = null, timer, preferenceTimer, previewRaf = 0, attempt = 0, logoAttempt = 0, disposed = false
+let pollController = null, pollErrors = 0
 
 function setFrozen(value) {
   if (value === frozen.value) return
@@ -212,18 +216,36 @@ async function chooseLogo(event) {
   } catch (exception) { if (current === logoAttempt) logoError.value = exception.message }
   finally { if (url) URL.revokeObjectURL(url); if (current === logoAttempt) logoLoading.value = false }
 }
+function schedulePoll(current, delayMs = 1500) {
+  clearTimeout(timer)
+  if (disposed || current !== attempt || !documentVisible.value) return
+  timer = setTimeout(() => poll(current), delayMs)
+}
 async function poll(current) {
+  if (disposed || current !== attempt || !jobUrl.value) return
+  if (!documentVisible.value) return
+  pollController?.abort()
+  const controller = new AbortController()
+  pollController = controller
   try {
-    const { data } = await api.get(jobUrl.value, requestConfig)
-    if (current !== attempt || disposed) return
+    const { data } = await api.get(jobUrl.value, { ...requestConfig, signal: controller.signal })
+    if (current !== attempt || disposed || controller.signal.aborted) return
+    pollErrors = 0
     status.value = data.status; progress.value = data.progress || 0
     if (data.status === 'error') { jobUrl.value = ''; error.value = data.error || 'The video could not be rendered. Try again.'; return }
-    if (data.status !== 'complete') timer = setTimeout(() => poll(current), 1500)
+    if (data.status !== 'complete') schedulePoll(current, 1500)
   } catch (exception) {
-    if (current === attempt && !disposed) {
-      if ([400, 401, 403, 404, 410, 422].includes(exception.response?.status)) jobUrl.value = ''
-      status.value = 'error'; error.value = exception.response ? getApiErrorMessage(exception) : 'The export status could not load. Try again to reconnect.'
+    if (current !== attempt || disposed || isCanceledRequest(exception, controller.signal)) return
+    const httpStatus = exception.response?.status
+    if (!httpStatus && pollErrors < POLL_RETRY_DELAYS_MS.length) {
+      const delay = POLL_RETRY_DELAYS_MS[pollErrors++]
+      schedulePoll(current, delay)
+      return
     }
+    if ([400, 401, 403, 404, 410, 422].includes(httpStatus)) jobUrl.value = ''
+    status.value = 'error'; error.value = exception.response ? getApiErrorMessage(exception) : 'The export status could not load. Try again to reconnect.'
+  } finally {
+    if (pollController === controller) pollController = null
   }
 }
 async function download() {
@@ -245,7 +267,8 @@ async function download() {
 async function start() {
   if (busy.value || validation.value || logoLoading.value) return
   // If polling lost its connection, recheck the same job instead of making another.
-  if (jobUrl.value && status.value === 'error') { status.value = 'queued'; error.value = ''; void poll(++attempt); return }
+  if (jobUrl.value && status.value === 'error') { pollErrors = 0; status.value = 'queued'; error.value = ''; void poll(++attempt); return }
+  pollErrors = 0
   const current = ++attempt, base = props.pairUrl
   status.value = 'starting'; error.value = ''; notice.value = ''; progress.value = 0
   try {
@@ -261,7 +284,7 @@ async function start() {
   }
 }
 async function cancel() {
-  attempt++; clearTimeout(timer)
+  attempt++; clearTimeout(timer); pollController?.abort(); pollController = null; pollErrors = 0
   const url = jobUrl.value
   jobUrl.value = ''; status.value = 'idle'; error.value = ''; notice.value = 'Export cancelled.'
   if (url) {
@@ -270,6 +293,15 @@ async function cancel() {
   }
 }
 watch(busy, value => emit('busy', value))
+watch(documentVisible, (visible) => {
+  if (!busy.value || !jobUrl.value) return
+  if (!visible) {
+    clearTimeout(timer)
+    pollController?.abort()
+    return
+  }
+  void poll(attempt)
+})
 watch([options, branding, logoData], () => {
   if (!busy.value) {
     if (jobUrl.value && status.value === 'error') void api.delete(jobUrl.value, requestConfig).catch(() => {})
@@ -305,7 +337,7 @@ onMounted(async () => {
   if (!disposed) preview()
 })
 onBeforeUnmount(() => {
-  disposed = true; logoAttempt++; cancelAnimationFrame(previewRaf); clearTimeout(timer); clearTimeout(preferenceTimer); savePreferences()
+  disposed = true; logoAttempt++; cancelAnimationFrame(previewRaf); clearTimeout(timer); clearTimeout(preferenceTimer); pollController?.abort(); savePreferences()
   if (busy.value || status.value === 'error') void cancel()
 })
 </script>

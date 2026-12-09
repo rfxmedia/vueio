@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Cookie, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Cookie, Depends, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
@@ -9,6 +9,7 @@ from app.db import get_db
 from app.models import WorkspaceLut
 from app.services.auth import require_admin, require_auth
 from app.services.cube_luts import MAX_LIBRARY_BYTES, MAX_LIBRARY_COUNT, MAX_LUT_BYTES, validate_cube
+from app.services.media import etag_matches_request
 from app.services.share_access import validate_share
 
 
@@ -31,8 +32,16 @@ def get_lut(db, lut_id):
     return lut
 
 
-def cube_response(lut):
-    return PlainTextResponse(lut.cube_text, headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+def cube_response(lut, request: Request | None = None):
+    etag = f'"{lut.id}-{lut.byte_size}"'
+    headers = {
+        'Cache-Control': 'private, max-age=86400',
+        'ETag': etag,
+        'X-Content-Type-Options': 'nosniff',
+    }
+    if etag_matches_request(request, etag):
+        return Response(status_code=304, headers=headers)
+    return PlainTextResponse(lut.cube_text, headers=headers)
 
 
 def lock_library(db):
@@ -55,10 +64,10 @@ def list_luts(response: Response, vueio_session: str | None = Cookie(None), db: 
 
 
 @router.get('/api/luts/{lut_id}', summary='Get a LUT file')
-def read_lut(lut_id: str, vueio_session: str | None = Cookie(None), db: Session = Depends(get_db)):
+def read_lut(lut_id: str, request: Request, vueio_session: str | None = Cookie(None), db: Session = Depends(get_db)):
     """Return the text of one .cube LUT file."""
     require_auth(vueio_session)
-    return cube_response(get_lut(db, lut_id))
+    return cube_response(get_lut(db, lut_id), request=request)
 
 
 @router.post('/api/admin/luts', status_code=201, summary='Upload a LUT')
@@ -109,6 +118,6 @@ def list_shared_luts(share_id: str, response: Response, share_token: str | None 
 
 
 @router.get('/api/shared/{share_id}/luts/{lut_id}')
-def read_shared_lut(share_id: str, lut_id: str, share_token: str | None = None, db: Session = Depends(get_db)):
+def read_shared_lut(share_id: str, lut_id: str, request: Request, share_token: str | None = None, db: Session = Depends(get_db)):
     validate_share(share_id, None, db, SHARE_TYPES, share_token=share_token, track_access=False)
-    return cube_response(get_lut(db, lut_id))
+    return cube_response(get_lut(db, lut_id), request=request)

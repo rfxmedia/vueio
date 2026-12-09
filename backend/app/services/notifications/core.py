@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, event as sa_event, or_
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -45,6 +45,7 @@ NOTIFICATION_SCOPES = {'all_visible', 'related_to_me'}
 NOTIFICATION_PROVIDERS = {'discord'}
 DELIVERY_STATUSES = {'pending', 'sending', 'sent', 'failed'}
 DISPATCH_INTERVAL_SECONDS = 8
+DISPATCH_IDLE_TIMEOUT_SECONDS = 60
 MAX_DELIVERY_ATTEMPTS = 8
 
 EVENT_BUCKETS = {
@@ -76,7 +77,37 @@ DEFAULT_CHANNELS = {
 
 _dispatcher_started = False
 _dispatcher_lock = threading.Lock()
+_dispatcher_wakeup = threading.Event()
+_provider_settings_lock = threading.Lock()
+_provider_settings_cache_key: tuple[str, int, int] | None = None
+_provider_settings_cache_data: dict[str, Any] | None = None
 DISCORD_BOT_PERMISSIONS = 84992
+
+
+@sa_event.listens_for(Session, 'after_commit')
+def _wake_dispatcher_after_commit(session: Session) -> None:
+    if session.info.pop('_notify_dispatcher', False):
+        _dispatcher_wakeup.set()
+
+
+@sa_event.listens_for(Session, 'after_rollback')
+def _clear_dispatcher_flag_after_rollback(session: Session) -> None:
+    session.info.pop('_notify_dispatcher', None)
+
+
+def _clone_json_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _clone_json_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_json_value(item) for item in value]
+    return value
+
+
+def _invalidate_provider_settings_cache() -> None:
+    global _provider_settings_cache_key, _provider_settings_cache_data
+    with _provider_settings_lock:
+        _provider_settings_cache_key = None
+        _provider_settings_cache_data = None
 
 
 def _event_audience(user: dict, access_role: str | None) -> str:
@@ -88,24 +119,43 @@ def _provider_settings_path():
 
 
 def _load_provider_settings() -> dict[str, Any]:
+    global _provider_settings_cache_key, _provider_settings_cache_data
     path = _provider_settings_path()
-    if not path.exists():
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        _invalidate_provider_settings_cache()
         return {}
+    except OSError:
+        return {}
+
+    stat_key = (str(path), st.st_mtime_ns, st.st_size)
+    with _provider_settings_lock:
+        if _provider_settings_cache_key == stat_key and _provider_settings_cache_data is not None:
+            return _clone_json_value(_provider_settings_cache_data)
+
     try:
         data = json.loads(path.read_text())
     except Exception:
         logger.warning('Failed to read notification provider settings', exc_info=True)
         return {}
-    return data if isinstance(data, dict) else {}
+    parsed = data if isinstance(data, dict) else {}
+    with _provider_settings_lock:
+        _provider_settings_cache_key = stat_key
+        _provider_settings_cache_data = _clone_json_value(parsed)
+    return parsed
 
 
 def _save_provider_settings(data: dict[str, Any]) -> None:
     path = _provider_settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(f'{path.suffix}.tmp')
-    tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
-    os.chmod(tmp_path, 0o600)
-    tmp_path.replace(path)
+    try:
+        tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+        os.chmod(tmp_path, 0o600)
+        tmp_path.replace(path)
+    finally:
+        _invalidate_provider_settings_cache()
 
 
 def _discord_provider_settings() -> dict[str, Any]:
@@ -190,6 +240,7 @@ def save_discord_provider_settings(payload: dict[str, Any]) -> dict[str, Any]:
     _save_provider_settings(providers)
     if is_discord_provider_configured():
         start_notification_dispatcher()
+        _dispatcher_wakeup.set()
     return get_discord_provider_settings()
 
 
@@ -540,7 +591,13 @@ def _tracker_path(project_id: str, tracker_name: str | None) -> str:
     return f'/projects/{encoded_project_id}/t/{encoded_tracker_name}'
 
 
-def _add_notification_metadata(item: dict[str, Any], project: HorizonProject, tracker: HorizonTracker) -> dict[str, Any]:
+def _add_notification_metadata(
+    item: dict[str, Any],
+    project: HorizonProject,
+    tracker: HorizonTracker,
+    *,
+    base_url: str | None = None,
+) -> dict[str, Any]:
     item['project_title'] = project.title
     item['project_slug'] = project.slug
     item['project_thumbnail_path'] = project.thumbnail_path
@@ -550,15 +607,15 @@ def _add_notification_metadata(item: dict[str, Any], project: HorizonProject, tr
     item['created_at_iso'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(float(item.get('created_at') or 0)))
     path = _tracker_path(item['project_id'], tracker.name)
     item['target_path'] = path
-    base_url = _public_base_url()
-    if base_url:
-        item['target_url'] = f'{base_url}{path}'
+    resolved_base_url = _public_base_url() if base_url is None else base_url
+    if resolved_base_url:
+        item['target_url'] = f'{resolved_base_url}{path}'
     if isinstance(item.get('target'), dict):
         item['target']['tracker_ref'] = tracker.name
         item['target']['tracker_slug'] = tracker.slug
         item['target']['path'] = path
-        if base_url:
-            item['target']['url'] = f'{base_url}{path}'
+        if resolved_base_url:
+            item['target']['url'] = f'{resolved_base_url}{path}'
     return item
 
 
@@ -650,6 +707,8 @@ def list_notification_feed(
             )
         return visible_cache[key]
 
+    public_base_url = _public_base_url()
+    project_ids = list(project_map.keys())
     items: list[dict[str, Any]] = []
     cursor_created_at = before_created_at
     cursor_id = before_id
@@ -658,9 +717,11 @@ def list_notification_feed(
     next_before_id = None
     included_calendar_days: set[str] = set()
     reached_calendar_day_limit = False
+    exhausted_rows = False
+    last_scanned_created_at: float | None = None
 
     while len(items) < page_limit and not reached_calendar_day_limit:
-        query = db.query(TrackerEvent).filter(TrackerEvent.project_id.in_(list(project_map.keys())))
+        query = db.query(TrackerEvent).filter(TrackerEvent.project_id.in_(project_ids))
         query = _cursor_filter(query, cursor_created_at, cursor_id)
         rows = (
             query
@@ -669,11 +730,13 @@ def list_notification_feed(
             .all()
         )
         if not rows:
+            exhausted_rows = True
             break
 
         for event in rows:
             cursor_created_at = event.created_at
             cursor_id = event.id
+            last_scanned_created_at = event.created_at
             if not _event_filter_matches(event.event_type, filter_value):
                 continue
             if not preference_allows_event(event.event_type):
@@ -702,7 +765,7 @@ def list_notification_feed(
                 reached_calendar_day_limit = True
                 break
             included_calendar_days.add(event_day)
-            items.append(_add_notification_metadata(serialized, project, tracker))
+            items.append(_add_notification_metadata(serialized, project, tracker, base_url=public_base_url))
             if len(items) == page_limit:
                 next_before_created_at = event.created_at
                 next_before_id = event.id
@@ -713,18 +776,48 @@ def list_notification_feed(
         if reached_calendar_day_limit:
             break
         if len(rows) < batch_limit:
+            exhausted_rows = True
             break
 
     unread_count = 0
     if include_unread:
-        unread_count = count_unread_notifications(
-            db,
-            user=user,
-            auth_mode=auth_mode,
-            scope=normalized_scope,
-            filter_value=filter_value,
-            after_created_at=read_state.last_seen_created_at if read_state else 0,
+        after_created_at = float(read_state.last_seen_created_at or 0) if read_state else 0.0
+        main_scan_covered_unread = (
+            before_created_at is None
+            and before_id is None
+            and normalized_read_status == 'all'
+            and not reached_calendar_day_limit
+            and (
+                exhausted_rows
+                or (
+                    after_created_at > 0
+                    and last_scanned_created_at is not None
+                    and float(last_scanned_created_at) <= after_created_at
+                )
+            )
         )
+        if main_scan_covered_unread:
+            if after_created_at > 0:
+                unread_count = min(
+                    sum(1 for item in items if float(item.get('created_at') or 0) > after_created_at),
+                    100,
+                )
+            else:
+                unread_count = min(len(items), 100)
+        else:
+            unread_count = _count_unread_with_context(
+                db,
+                user=user,
+                project_ids=project_ids,
+                project_map=project_map,
+                access_roles=access_roles,
+                tracker_map=tracker_map,
+                visible_shot_ids_fn=visible_shot_ids,
+                preference_allows_event=preference_allows_event,
+                scope=normalized_scope,
+                filter_value=filter_value,
+                after_created_at=after_created_at,
+            )
     return {
         'items': items,
         'next_before_created_at': next_before_created_at,
@@ -736,6 +829,65 @@ def list_notification_feed(
         'filter': (filter_value or 'all').strip() or 'all',
         'read_status': normalized_read_status,
     }
+
+
+def _count_unread_with_context(
+    db: Session,
+    *,
+    user: dict,
+    project_ids: list[str],
+    project_map: dict[str, HorizonProject],
+    access_roles: dict[str, str | None],
+    tracker_map: dict[tuple[str, str], HorizonTracker],
+    visible_shot_ids_fn,
+    preference_allows_event,
+    scope: str,
+    filter_value: str | None,
+    after_created_at: float,
+    limit: int = 100,
+) -> int:
+    count = 0
+    cursor_created_at: float | None = None
+    cursor_id: int | None = None
+    batch_limit = 200
+
+    while count < limit:
+        query = db.query(TrackerEvent).filter(TrackerEvent.project_id.in_(project_ids))
+        if after_created_at > 0:
+            query = query.filter(TrackerEvent.created_at > after_created_at)
+        query = _cursor_filter(query, cursor_created_at, cursor_id)
+        rows = (
+            query
+            .order_by(TrackerEvent.created_at.desc(), TrackerEvent.id.desc())
+            .limit(batch_limit)
+            .all()
+        )
+        if not rows:
+            break
+        for event in rows:
+            cursor_created_at = event.created_at
+            cursor_id = event.id
+            if not _event_filter_matches(event.event_type, filter_value):
+                continue
+            if not preference_allows_event(event.event_type):
+                continue
+            if event.project_id not in project_map or (event.project_id, event.tracker_id) not in tracker_map:
+                continue
+            event_visible_shot_ids = visible_shot_ids_fn(event.project_id, event.tracker_id)
+            if scope == 'related_to_me' and not _event_has_related_target(event, event_visible_shot_ids):
+                continue
+            if serialize_tracker_event(
+                event,
+                visible_shot_ids=event_visible_shot_ids,
+                audience=_event_audience(user, access_roles.get(event.project_id)),
+            ) is None:
+                continue
+            count += 1
+            if count >= limit:
+                return limit
+        if len(rows) < batch_limit:
+            break
+    return count
 
 
 def notification_calendar_day_key(created_at: float | int | None) -> str:
@@ -767,27 +919,65 @@ def count_unread_notifications(
     filter_value: str | None,
     after_created_at: float,
 ) -> int:
-    if not after_created_at:
-        return min(len(list_notification_feed(
-            db,
-            user=user,
-            auth_mode=auth_mode,
-            limit=100,
-            filter_value=filter_value,
-            scope=scope,
-            include_unread=False,
-        )['items']), 100)
+    user_id = _user_id(user)
+    if not user_id:
+        return 0
+    normalized_scope = resolve_notification_scope(db, scope, user)
+    preferences = serialize_notification_preferences(get_notification_preferences(db, user_id, user), user_id, user)
+    if not preferences['channels'].get('in_app', True):
+        return 0
+    enabled_event_types = preferences.get('event_types') or []
 
-    response = list_notification_feed(
+    def preference_allows_event(event_type: str) -> bool:
+        return (
+            not enabled_event_types
+            or event_type in enabled_event_types
+            or notification_bucket_for_event(event_type) in enabled_event_types
+        )
+
+    projects = list_visible_horizon_projects(db, user, auth_mode=auth_mode)
+    if not projects:
+        return 0
+    project_map = {project.id: project for project in projects}
+    project_ids = list(project_map.keys())
+    access_roles = {
+        project.id: get_horizon_project_access_role(db, project, user, auth_mode=auth_mode)
+        for project in projects
+    }
+    trackers = (
+        db.query(HorizonTracker)
+        .filter(HorizonTracker.project_id.in_(project_ids))
+        .all()
+    )
+    tracker_map = {(tracker.project_id, tracker.id): tracker for tracker in trackers}
+    visible_cache: dict[tuple[str, str, str], set[str] | None] = {}
+
+    def visible_shot_ids(project_id: str, tracker_id: str) -> set[str] | None:
+        key = (project_id, tracker_id, normalized_scope)
+        if key not in visible_cache:
+            visible_cache[key] = _visible_shot_ids_for_scope(
+                db,
+                project_id=project_id,
+                tracker_id=tracker_id,
+                user=user,
+                access_role=access_roles.get(project_id),
+                scope=normalized_scope,
+            )
+        return visible_cache[key]
+
+    return _count_unread_with_context(
         db,
         user=user,
-        auth_mode=auth_mode,
-        limit=100,
+        project_ids=project_ids,
+        project_map=project_map,
+        access_roles=access_roles,
+        tracker_map=tracker_map,
+        visible_shot_ids_fn=visible_shot_ids,
+        preference_allows_event=preference_allows_event,
+        scope=normalized_scope,
         filter_value=filter_value,
-        scope=scope,
-        include_unread=False,
+        after_created_at=float(after_created_at or 0),
     )
-    return len([item for item in response['items'] if float(item.get('created_at') or 0) > after_created_at])
 
 
 def _subscription_filters_match(subscription: NotificationSubscription, event: TrackerEvent) -> bool:
@@ -852,6 +1042,7 @@ def enqueue_tracker_event_deliveries(db: Session, event: TrackerEvent) -> None:
         return
 
     now = time.time()
+    enqueued = False
     for subscription in subscriptions:
         if subscription.provider not in NOTIFICATION_PROVIDERS:
             continue
@@ -887,6 +1078,9 @@ def enqueue_tracker_event_deliveries(db: Session, event: TrackerEvent) -> None:
             created_at=now,
             updated_at=now,
         ))
+        enqueued = True
+    if enqueued:
+        db.info['_notify_dispatcher'] = True
 
 
 def serialize_subscription(subscription: NotificationSubscription) -> dict[str, Any]:
@@ -1105,10 +1299,11 @@ def _send_provider_payload(provider: str, payload: dict[str, Any]) -> None:
     raise RuntimeError(f'Notification provider is not implemented: {provider}')
 
 
-def dispatch_due_notifications_once(limit: int = 25) -> int:
+def _dispatch_due_notifications(limit: int = 25) -> tuple[int, float | None]:
     db = SessionLocal()
     now = time.time()
     processed = 0
+    min_retry_delay: float | None = None
     try:
         deliveries = (
             db.query(NotificationDelivery)
@@ -1135,23 +1330,37 @@ def dispatch_due_notifications_once(limit: int = 25) -> int:
                 delivery.status = 'failed'
                 delivery.last_error = 'Delivery failed'
                 delivery.next_attempt_at = time.time() + delay
+                if min_retry_delay is None or delay < min_retry_delay:
+                    min_retry_delay = float(delay)
                 logger.warning('Notification delivery failed (%s)', type(exc).__name__)
             delivery.updated_at = time.time()
             db.add(delivery)
             db.commit()
             processed += 1
-        return processed
+        return processed, min_retry_delay
     finally:
         db.close()
 
 
+def dispatch_due_notifications_once(limit: int = 25) -> int:
+    processed, _retry_delay = _dispatch_due_notifications(limit=limit)
+    return processed
+
+
 def _dispatcher_loop() -> None:
     while True:
+        _dispatcher_wakeup.clear()
+        wait_seconds = float(DISPATCH_IDLE_TIMEOUT_SECONDS)
         try:
-            dispatch_due_notifications_once()
+            processed, retry_delay = _dispatch_due_notifications()
+            if processed >= 25:
+                continue
+            if retry_delay is not None:
+                wait_seconds = max(1.0, min(float(DISPATCH_IDLE_TIMEOUT_SECONDS), retry_delay))
         except Exception as exc:
             logger.warning('Notification dispatcher tick failed (%s)', type(exc).__name__)
-        time.sleep(DISPATCH_INTERVAL_SECONDS)
+            wait_seconds = float(DISPATCH_INTERVAL_SECONDS)
+        _dispatcher_wakeup.wait(timeout=wait_seconds)
 
 
 def start_notification_dispatcher() -> None:

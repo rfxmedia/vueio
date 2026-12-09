@@ -5,8 +5,10 @@ import hashlib
 import os
 import re
 import stat
+import threading
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -15,6 +17,9 @@ from app.config import get_settings
 from app.services.project_permissions import make_project_path_smb_mutable
 
 settings = get_settings()
+_STORAGE_ROOT_AVAIL_TTL_SECONDS = 5.0
+_storage_root_avail_lock = threading.Lock()
+_storage_root_avail_cache: dict[tuple[str, str], float] = {}
 
 def validate_safe_id(value: str, name: str = 'ID') -> str:
     if not value or not value.strip():
@@ -42,10 +47,10 @@ def normalize_project_storage_path(value: str | None, *, allow_empty: bool = Fal
     return '/'.join(parts)
 
 
-def _configured_custom_storage_roots() -> dict[str, dict]:
-    raw = str(settings.PROJECT_STORAGE_ROOTS or '').strip()
+@lru_cache(maxsize=4)
+def _parse_custom_storage_roots(raw: str) -> tuple[tuple[str, str, Path, str], ...]:
     if not raw:
-        return {}
+        return ()
     try:
         values = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -53,7 +58,7 @@ def _configured_custom_storage_roots() -> dict[str, dict]:
     if not isinstance(values, dict):
         raise RuntimeError('PROJECT_STORAGE_ROOTS must be a JSON object mapping names to paths')
 
-    roots = {}
+    roots: dict[str, tuple[str, Path, str]] = {}
     sentinels: set[str] = set()
     for label, value in values.items():
         if not isinstance(value, dict):
@@ -76,52 +81,66 @@ def _configured_custom_storage_roots() -> dict[str, dict]:
             raise RuntimeError('PROJECT_STORAGE_ROOTS contains duplicate normalized names')
         if sentinel in sentinels:
             raise RuntimeError('PROJECT_STORAGE_ROOTS contains duplicate storage sentinels')
-        for existing in roots.values():
-            existing_path = existing['path']
+        for _existing_label, existing_path, _existing_sentinel in roots.values():
             if (
                 resolved_path == existing_path
                 or resolved_path.is_relative_to(existing_path)
                 or existing_path.is_relative_to(resolved_path)
             ):
                 raise RuntimeError('PROJECT_STORAGE_ROOTS paths must not overlap')
-        roots[root_id] = {
-            'label': str(label).strip(),
-            'path': resolved_path,
-            'sentinel': sentinel,
-        }
+        roots[root_id] = (str(label).strip(), resolved_path, sentinel)
         sentinels.add(sentinel)
-    return roots
+    return tuple((root_id, label, path, sentinel) for root_id, (label, path, sentinel) in roots.items())
 
 
-def storage_root_is_available(item: dict) -> bool:
+def _configured_custom_storage_roots() -> dict[str, dict]:
+    raw = str(settings.PROJECT_STORAGE_ROOTS or '').strip()
+    return {
+        root_id: {'label': label, 'path': path, 'sentinel': sentinel}
+        for root_id, label, path, sentinel in _parse_custom_storage_roots(raw)
+    }
+
+
+def storage_root_is_available(item: dict, *, force_check: bool = False) -> bool:
     path = item['path']
-    if not path.is_dir():
-        return False
     sentinel = item.get('sentinel')
-    if not sentinel or not re.fullmatch(r'[a-f0-9]{32,128}', sentinel):
-        return False
-    marker = path / '.vueio-storage-id'
-    descriptor = None
-    try:
-        descriptor = os.open(
-            marker,
-            os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW,
-        )
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            return False
-        payload = os.read(descriptor, 130)
-        if os.read(descriptor, 1):
-            return False
-        # Command-line registration records the token with an ordinary
-        # trailing newline. Do not silently accept spaces or other control
-        # characters that the installer would reject.
-        value = payload.decode('ascii').rstrip('\n')
-        return bool(re.fullmatch(r'[a-f0-9]{32,128}', value)) and value == sentinel
-    except (OSError, UnicodeDecodeError):
-        return False
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
+    cache_key = (str(path), str(sentinel or ''))
+    if not force_check:
+        now = time.monotonic()
+        with _storage_root_avail_lock:
+            expires_at = _storage_root_avail_cache.get(cache_key)
+            if expires_at is not None and expires_at > now:
+                return True
+
+    available = False
+    if path.is_dir() and sentinel and re.fullmatch(r'[a-f0-9]{32,128}', sentinel):
+        marker = path / '.vueio-storage-id'
+        descriptor = None
+        try:
+            descriptor = os.open(
+                marker,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW,
+            )
+            if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                payload = os.read(descriptor, 130)
+                if not os.read(descriptor, 1):
+                    # Command-line registration records the token with an ordinary
+                    # trailing newline. Do not silently accept spaces or other control
+                    # characters that the installer would reject.
+                    value = payload.decode('ascii').rstrip('\n')
+                    available = bool(re.fullmatch(r'[a-f0-9]{32,128}', value)) and value == sentinel
+        except (OSError, UnicodeDecodeError):
+            available = False
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+    with _storage_root_avail_lock:
+        if available:
+            _storage_root_avail_cache[cache_key] = time.monotonic() + _STORAGE_ROOT_AVAIL_TTL_SECONDS
+        else:
+            _storage_root_avail_cache.pop(cache_key, None)
+    return available
 
 
 def configured_project_storage_catalog() -> dict[str, dict]:
@@ -137,18 +156,21 @@ def configured_project_storage_roots() -> dict[str, Path]:
     return roots
 
 
-def resolve_storage_location(storage_root: str, storage_path: str) -> Path:
+def resolve_storage_location(storage_root: str, storage_path: str, *, force_check: bool = False) -> Path:
     root_name = str(storage_root or 'data').strip().lower()
-    catalog = configured_project_storage_catalog()
-    external_item = catalog.get(root_name)
-    if root_name != 'data' and external_item is not None and not storage_root_is_available(external_item):
-        raise HTTPException(
-            status_code=409,
-            detail='Selected storage location is unavailable or its mounted filesystem changed',
-        )
-    base = configured_project_storage_roots().get(root_name)
-    if base is None:
-        raise HTTPException(status_code=409, detail='Selected storage location is not configured')
+    if root_name == 'data':
+        base = settings.projects_dir
+    else:
+        catalog = configured_project_storage_catalog()
+        external_item = catalog.get(root_name)
+        if external_item is None:
+            raise HTTPException(status_code=409, detail='Selected storage location is not configured')
+        if not storage_root_is_available(external_item, force_check=force_check):
+            raise HTTPException(
+                status_code=409,
+                detail='Selected storage location is unavailable or its mounted filesystem changed',
+            )
+        base = external_item['path']
     relative = normalize_project_storage_path(storage_path)
     base = base.resolve()
     target = (base / relative).resolve()
@@ -159,10 +181,10 @@ def resolve_storage_location(storage_root: str, storage_path: str) -> Path:
     return target
 
 
-def resolve_project_root(project) -> Path:
+def resolve_project_root(project, *, force_check: bool = False) -> Path:
     storage_root = str(getattr(project, 'storage_root', None) or 'data').strip().lower()
     storage_path = str(getattr(project, 'storage_path', None) or getattr(project, 'id', '')).strip()
-    return resolve_storage_location(storage_root, storage_path)
+    return resolve_storage_location(storage_root, storage_path, force_check=force_check)
 
 
 def lock_project_storage(db, project) -> None:
@@ -185,7 +207,7 @@ def check_project_folder_assignment(db, storage_root: str, storage_path: str, *,
             db.execute(text('SELECT pg_advisory_xact_lock(1987402301)'))
         elif connection.dialect.name == 'sqlite' and not connection.connection.driver_connection.in_transaction:
             connection.exec_driver_sql('BEGIN IMMEDIATE')
-    target = resolve_storage_location(storage_root, storage_path)
+    target = resolve_storage_location(storage_root, storage_path, force_check=True)
     data_root = settings.DATA_DIR.resolve()
     if storage_root != 'data' and (target.is_relative_to(data_root) or data_root.is_relative_to(target)):
         raise HTTPException(status_code=409, detail='Choose a media folder outside Vue app data.')
@@ -202,13 +224,13 @@ def check_project_folder_assignment(db, storage_root: str, storage_path: str, *,
     return target
 
 
-def resolve_horizon_project_root(db, project_id: str) -> Path:
+def resolve_horizon_project_root(db, project_id: str, *, force_check: bool = False) -> Path:
     from app.models import HorizonProject
 
     project = db.query(HorizonProject).filter(HorizonProject.id == project_id).first()
     if project is None:
         raise HTTPException(status_code=404, detail='Horizons project not found')
-    return resolve_project_root(project)
+    return resolve_project_root(project, force_check=force_check)
 
 
 def storage_location_is_read_only(path: Path) -> bool:
@@ -227,9 +249,9 @@ def storage_location_is_read_only(path: Path) -> bool:
         return True
 
 
-def project_storage_is_read_only(project) -> bool:
+def project_storage_is_read_only(project, *, force_check: bool = False) -> bool:
     try:
-        return storage_location_is_read_only(resolve_project_root(project))
+        return storage_location_is_read_only(resolve_project_root(project, force_check=force_check))
     except HTTPException:
         return True
 

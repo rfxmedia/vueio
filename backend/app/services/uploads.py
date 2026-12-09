@@ -6,6 +6,7 @@ import logging
 import stat
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from app.services.storage_capacity import ensure_path_capacity
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-UPLOAD_CHUNK_SIZE = 1 * 1024 * 1024
+UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024
 UPLOAD_MAX_CHUNK_SIZE = 8 * 1024 * 1024
 UPLOAD_SCOPE_PROJECT = 'project_folder'
 UPLOAD_SCOPE_SHARED = 'shared_folder'
@@ -397,6 +398,27 @@ def _update_session_status_from_items(session: UploadSession, items: list[Upload
     session.expires_at = now + _configured_limit(settings.UPLOAD_SESSION_TTL_SECONDS)
 
 
+def _update_session_status_from_db(db: Session, session: UploadSession, now: float) -> None:
+    status_counts = dict(
+        db.query(UploadItem.status, func.count(UploadItem.id))
+        .filter(UploadItem.session_id == session.id)
+        .group_by(UploadItem.status)
+        .all()
+    )
+    total = sum(status_counts.values())
+    if any(status not in TERMINAL_UPLOAD_STATUSES for status in status_counts):
+        session.status = 'active'
+    elif total > 0 and status_counts.get('complete', 0) == total:
+        session.status = 'complete'
+    elif status_counts.get('error', 0) > 0:
+        session.status = 'error'
+    else:
+        session.status = 'canceled'
+    session.updated_at = now
+    session.last_activity_at = now
+    session.expires_at = now + _configured_limit(settings.UPLOAD_SESSION_TTL_SECONDS)
+
+
 def _finalize_upload_item(
     db: Session,
     session: UploadSession,
@@ -730,6 +752,41 @@ def get_upload_session_for_scope(
     return session, _get_session_items(db, session.id)
 
 
+def get_upload_item_for_scope(
+    db: Session,
+    *,
+    session_id: str,
+    item_id: str,
+    scope_type: str,
+    share_id: str | None = None,
+    project_id: str | None = None,
+    owner_user_id: str | None = None,
+) -> tuple[UploadSession, UploadItem]:
+    session = (
+        db.query(UploadSession)
+        .filter(UploadSession.id == session_id)
+        .filter(UploadSession.scope_type == scope_type)
+        .filter(UploadSession.share_id == share_id if share_id is not None else UploadSession.share_id.is_(None))
+        .filter(UploadSession.project_id == project_id if project_id is not None else UploadSession.project_id.is_(None))
+        .first()
+    )
+    if session is None or session.owner_user_id != owner_user_id:
+        raise HTTPException(status_code=404, detail='Upload session not found')
+    now = time.time()
+    if session.expires_at is not None and session.expires_at < now and session.status not in {'complete', 'expired'}:
+        cleanup_expired_upload_sessions(db)
+        db.refresh(session)
+    item = (
+        db.query(UploadItem)
+        .filter(UploadItem.session_id == session.id)
+        .filter(UploadItem.id == item_id)
+        .first()
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail='Upload item not found')
+    return session, item
+
+
 def append_upload_chunk(
     db: Session,
     *,
@@ -748,8 +805,7 @@ def append_upload_chunk(
     if session.status in {'canceled', 'expired'}:
         raise HTTPException(status_code=409, detail='Upload session is no longer active')
     if item.status == 'complete':
-        items = _get_session_items(db, session.id)
-        return session, items, item
+        return session, [], item
     if item.status == 'canceled':
         raise HTTPException(status_code=409, detail='Upload item was canceled')
     if item.size_bytes and len(chunk) > max_chunk_bytes:
@@ -758,7 +814,8 @@ def append_upload_chunk(
         raise HTTPException(status_code=400, detail='Upload chunk cannot be empty')
 
     temp_path = Path(item.temp_path or _create_temp_path(_target_path_for_item(root_dir, item.final_path or join_upload_path(session.base_path, item.rel_path)), item.id))
-    _ensure_upload_parent_dir(temp_path)
+    if offset == 0 or not item.bytes_received:
+        _ensure_upload_parent_dir(temp_path)
     descriptor = _open_upload_temp(temp_path)
     try:
         current_size = os.fstat(descriptor).st_size
@@ -790,9 +847,13 @@ def append_upload_chunk(
             root_dir=root_dir,
             now=now,
         )
-
-    items = _get_session_items(db, session.id)
-    _update_session_status_from_items(session, items, now)
+        db.flush()
+        _update_session_status_from_db(db, session, now)
+    else:
+        session.status = 'active'
+        session.updated_at = now
+        session.last_activity_at = now
+        session.expires_at = now + _configured_limit(settings.UPLOAD_SESSION_TTL_SECONDS)
     try:
         db.commit()
     except Exception:
@@ -805,7 +866,31 @@ def append_upload_chunk(
         session=session,
         paths=[completed_move.final_path] if completed_move else [],
     )
-    return session, items, item
+    return session, [], item
+
+
+def write_bounded_upload_sync(file: UploadFile, target_path: Path, *, root_dir: Path) -> int:
+    """Stream a legacy multipart upload from a threadpool worker."""
+    _ensure_upload_parent_dir(target_path)
+    descriptor = _open_upload_temp(target_path, exclusive=True)
+    bytes_written = 0
+    max_bytes = _configured_limit(settings.UPLOAD_MAX_FILE_BYTES)
+    try:
+        with os.fdopen(descriptor, 'wb', buffering=0) as handle:
+            descriptor = -1
+            while chunk := file.file.read(UPLOAD_MAX_CHUNK_SIZE):
+                if max_bytes and bytes_written + len(chunk) > max_bytes:
+                    raise HTTPException(status_code=413, detail='File exceeds the configured upload limit')
+                ensure_upload_capacity(root_dir, len(chunk))
+                handle.write(chunk)
+                bytes_written += len(chunk)
+    except Exception:
+        target_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    return bytes_written
 
 
 async def write_bounded_upload(file: UploadFile, target_path: Path, *, root_dir: Path) -> int:
@@ -965,6 +1050,24 @@ def get_authorized_upload_session(db: Session, scope: AuthorizedUploadScope, *, 
     )
 
 
+def get_authorized_upload_item(
+    db: Session,
+    scope: AuthorizedUploadScope,
+    *,
+    session_id: str,
+    item_id: str,
+) -> tuple[UploadSession, UploadItem]:
+    return get_upload_item_for_scope(
+        db,
+        session_id=session_id,
+        item_id=item_id,
+        scope_type=scope.scope_type,
+        share_id=scope.share_id,
+        project_id=scope.project_id,
+        owner_user_id=scope.owner_user_id,
+    )
+
+
 def append_authorized_upload_chunk(
     db: Session,
     scope: AuthorizedUploadScope,
@@ -983,6 +1086,47 @@ def cancel_authorized_upload_item(db: Session, scope: AuthorizedUploadScope, *, 
 
 def cancel_authorized_upload_session(db: Session, scope: AuthorizedUploadScope, *, session: UploadSession) -> tuple[UploadSession, list[UploadItem]]:
     return cancel_upload_session(db, session=session)
+
+
+def batch_latest_upload_metadata(
+    db: Session,
+    *,
+    scope_type: str,
+    final_paths: Iterable[str],
+    project_id: str | None = None,
+) -> dict[str, dict]:
+    normalized_paths = list(dict.fromkeys(
+        cleaned for value in final_paths
+        if (cleaned := normalize_upload_rel_path(value, allow_empty=True))
+    ))
+    if not normalized_paths:
+        return {}
+    result_by_path: dict[str, dict] = {}
+    chunk_size = 500
+    for start in range(0, len(normalized_paths), chunk_size):
+        chunk = normalized_paths[start:start + chunk_size]
+        query = (
+            db.query(UploadItem, UploadSession)
+            .join(UploadSession, UploadSession.id == UploadItem.session_id)
+            .filter(UploadItem.final_path.in_(chunk))
+            .filter(UploadItem.status == 'complete')
+            .filter(UploadSession.scope_type == scope_type)
+        )
+        if project_id is not None:
+            query = query.filter(UploadSession.project_id == project_id)
+        rows = (
+            query.order_by(UploadItem.completed_at.desc().nullslast(), UploadItem.updated_at.desc(), UploadItem.id.desc())
+            .all()
+        )
+        for item, session in rows:
+            if not item.final_path or item.final_path in result_by_path:
+                continue
+            result_by_path[item.final_path] = {
+                'uploaded_by': session.uploader_name,
+                'uploaded_at': item.completed_at or item.updated_at or session.updated_at,
+                'upload_session_id': session.id,
+            }
+    return result_by_path
 
 
 def get_latest_upload_metadata(

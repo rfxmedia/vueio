@@ -5,6 +5,7 @@ recipe, never an executable, shell command, filter graph, or output filename.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import os
 import re
@@ -146,14 +147,39 @@ def device_options(device):
     raise ValueError('Invalid processing device.')
 
 
+def _ffmpeg_threads():
+    return min(4, max(1, (os.cpu_count() or 4) // 2))
+
+
+@lru_cache(maxsize=4)
+def _ffmpeg_has_libwebp(ffmpeg_bin='ffmpeg'):
+    try:
+        output = subprocess.check_output(
+            [ffmpeg_bin, '-hide_banner', '-encoders'],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return ' libwebp ' in output
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _thumbnail_output_options(width, *, ffmpeg_bin='ffmpeg'):
+    if _ffmpeg_has_libwebp(ffmpeg_bin):
+        quality = '84' if width >= 1280 else '80'
+        return ['-c:v', 'libwebp', '-quality', quality, '-compression_level', '4', '-f', 'webp']
+    return ['-q:v', '4' if width >= 1280 else '5']
+
+
 def encoder_options(device, *, index=None, quality=23):
     _, encoder = device_options(device)
     suffix = f':v:{index}' if index is not None else ':v'
     result = [f'-c{suffix}', encoder]
     if encoder == 'libx264':
-        return result + [f'-preset{suffix}', 'medium' if quality == 16 else 'fast', f'-crf{suffix}', str(quality)]
+        return result + [f'-preset{suffix}', 'fast', f'-crf{suffix}', str(quality)]
     if encoder == 'h264_videotoolbox':
-        return result + ['-allow_sw', '0', f'-q{suffix}', '75' if quality == 16 else '65']
+        return result + ['-allow_sw', '0', f'-q{suffix}', '75' if quality <= 18 else '68' if quality <= 20 else '65']
     if encoder == 'h264_nvenc':
         return result + [f'-gpu{suffix}', device['id'].split(':')[1], f'-preset{suffix}', 'p4', f'-cq{suffix}', str(quality)]
     return result + [f'-qp{suffix}', str(quality)]
@@ -215,7 +241,7 @@ def thumbnail_decode_options(device):
     return options, 'hwdownload,format=nv12,'
 
 
-def build_command(input_path, output_path, recipe, device=None, *, audio_input_path=None, input_streams=(), cuda_inputs=None):
+def build_command(input_path, output_path, recipe, device=None, *, audio_input_path=None, input_streams=(), cuda_inputs=None, ffmpeg_bin='ffmpeg'):
     validate_recipe(recipe)
     prefix, encoder = device_options(device)
     cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error', '-y', *prefix]
@@ -341,19 +367,22 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
     if kind == 'thumbnail':
         width = int(recipe['width'])
         seek = ['-ss', str(recipe['seek'])] if recipe['seek'] > 0 else []
+        thumb_out = _thumbnail_output_options(width, ffmpeg_bin=ffmpeg_bin)
         if cuda_inputs:
             return cmd + decoder_options(0, 1) + seek + ['-i', str(input_path), '-frames:v', '1', '-vf',
-                f'scale_cuda={width}:-2:reset_sar=1:format=yuv420p,hwdownload,format=yuv420p', '-q:v', '2', str(output_path)]
+                f'scale_cuda={width}:-2:reset_sar=1:format=yuv420p,hwdownload,format=yuv420p', *thumb_out, str(output_path)]
         decode, download = thumbnail_decode_options(device)
         if not device and input_streams and input_streams[0].get('codec_name') == 'prores':
             decode = software_decode_options(input_streams[0], 1)
         return cmd + decode + seek + ['-i', str(input_path), '-frames:v', '1', '-vf',
-                              f'{download}scale=ceil(iw*sar/2)*2:ih,setsar=1,scale={width}:-2', '-q:v', '2', str(output_path)]
+                              f'{download}scale=ceil(iw*sar/2)*2:ih,setsar=1,scale={width}:-2,format=yuv420p', *thumb_out, str(output_path)]
     # Independent readers keep audio demand from buffering the much larger
     # video packets ahead of the encoder on long, high-bitrate source files.
     # Each stream is still decoded once, with its original timestamps.
+    thread_count = _ffmpeg_threads()
+    threads = str(thread_count)
     separate_audio = kind == 'mp4' or recipe.get('has_audio', False)
-    cmd += ['-filter_threads', '4', '-filter_complex_threads', '4', *decoder_options(0, 4)]
+    cmd += ['-filter_threads', threads, '-filter_complex_threads', threads, *decoder_options(0, thread_count)]
     if separate_audio:
         cmd += ['-an']
     if kind == 'hls':
@@ -362,19 +391,36 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
     if separate_audio:
         cmd += ['-vn', '-threads', '1', '-i', str(audio_input_path or input_path)]
     upload = ',format=nv12,hwupload' if encoder == 'h264_vaapi' else ''
+    source_stream = input_streams[0] if input_streams else {}
+    source_height = int(source_stream.get('height') or 0)
+    source_width = int(source_stream.get('width') or 0)
+    source_sar = source_stream.get('sample_aspect_ratio')
+    square_even_source = (
+        source_height > 0
+        and source_width > 0
+        and source_width % 2 == 0
+        and source_sar in (None, '', 'N/A', '0:1', '1:1')
+    )
+
+    def needs_scale(height):
+        if not height:
+            return False
+        if square_even_source and source_height == height:
+            return False
+        return True
 
     def preview_scale(height, algorithm):
         if cuda_inputs:
-            size = f'-2:{height}' if height else 'iw:ih'
+            size = f'-2:{height}' if needs_scale(height) else 'iw:ih'
             return f'scale_cuda={size}:format=nv12:interp_algo={algorithm}'
-        return (f'scale=-2:{height}:flags={algorithm}' if height else 'null') + upload
+        return (f'scale=-2:{height}:flags={algorithm}' if needs_scale(height) else 'null') + upload
 
     if kind == 'mp4':
-        cmd += ['-map', '0:v:0', '-map', '1:a:0?', *encoder_options(device), '-threads:v', '4']
+        cmd += ['-map', '0:v:0', '-map', '1:a:0?', *encoder_options(device), '-threads:v', threads]
         if encoder == 'h264_nvenc' and not cuda_inputs:
             cmd += ['-pix_fmt', 'yuv420p']
         height = int(recipe['height'])
-        if height or upload or cuda_inputs:
+        if needs_scale(height) or upload or cuda_inputs:
             cmd += ['-vf', preview_scale(height, 'bicubic')]
         return cmd + ['-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-progress', 'pipe:1', '-f', 'mp4', str(output_path)]
     variants, audio = recipe['variants'], recipe['has_audio']
@@ -391,10 +437,11 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
     # FFmpeg's NVENC wrapper uses zero for an all-intra stream.
     if encoder == 'h264_nvenc' and gop == 1:
         gop = 0
+    bf = '2' if encoder == 'libx264' else '0'
     for i, variant in enumerate(variants):
-        cmd += encoder_options(device, index=i, quality=16)
-        cmd += [f'-threads:v:{i}', '4']
-        cmd += [f'-profile:v:{i}', 'high', f'-g:v:{i}', str(gop), f'-bf:v:{i}', '0',
+        cmd += encoder_options(device, index=i, quality=20)
+        cmd += [f'-threads:v:{i}', threads]
+        cmd += [f'-profile:v:{i}', 'high', f'-g:v:{i}', str(gop), f'-bf:v:{i}', bf,
                 f'-force_key_frames:v:{i}', f'expr:gte(t,n_forced*{segment})', f'-b:v:{i}', variant['bitrate'],
                 f'-maxrate:v:{i}', variant['maxrate'], f'-bufsize:v:{i}', variant['bufsize']]
         if encoder == 'libx264':
@@ -402,7 +449,9 @@ def build_command(input_path, output_path, recipe, device=None, *, audio_input_p
         elif encoder != 'h264_vaapi' and not cuda_inputs:
             cmd += [f'-pix_fmt:v:{i}', 'yuv420p']
         if len(variants) == 1:
-            cmd += [f'-vf:v:{i}', preview_scale(int(variant['height']), 'lanczos')]
+            variant_height = int(variant['height'])
+            if needs_scale(variant_height) or upload or cuda_inputs:
+                cmd += [f'-vf:v:{i}', preview_scale(variant_height, 'lanczos')]
         if audio:
             cmd += [f'-c:a:{i}', 'aac', f'-b:a:{i}', variant['audio_bitrate'], f'-ac:a:{i}', '2', f'-ar:a:{i}', '48000']
     output_path = Path(output_path)
@@ -614,7 +663,8 @@ class NativeMedia:
                 target.mkdir()
             inputs = [f'/dev/fd/{fd}' for fd in input_fds]
             cmd = build_command(inputs if paired else inputs[0], target, recipe, self.devices[0],
-                                audio_input_path=inputs[-1] if separate_audio else None)
+                                audio_input_path=inputs[-1] if separate_audio else None,
+                                ffmpeg_bin='/opt/homebrew/bin/ffmpeg')
             cmd[0] = '/opt/homebrew/bin/ffmpeg'
             # Never let a playlist or concat document read unrelated host files.
             for input_index in reversed([i for i, item in enumerate(cmd) if item == '-i']):

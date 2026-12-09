@@ -351,7 +351,7 @@ const visibleExpandedPaths = computed(() => {
 watch(visibleExpandedPaths, (paths, previous = []) => {
   const previousPaths = new Set(previous)
   for (const path of paths) {
-    if (!previousPaths.has(path) || !stateOf(path)) void ensureLoaded(path, { force: true })
+    if (!previousPaths.has(path) || !stateOf(path)) void ensureLoaded(path)
   }
 }, { immediate: true })
 

@@ -17,6 +17,8 @@ from app.services.user_access import has_app_access
 settings = get_settings()
 MEDIA_ROOT = settings.MEDIA_ROOT
 HIDDEN_FOLDERS = settings.hidden_storage_folders
+_search_index_generation = 0
+_search_index_rebuilding = False
 
 
 def build_search_index() -> dict:
@@ -76,13 +78,78 @@ def build_search_index() -> dict:
 
 
 def get_search_index() -> dict:
+    global _search_index_rebuilding
     now = time.time()
     with _search_index_lock:
-        if _search_index_cache['built_at'] and now - _search_index_cache['built_at'] < SEARCH_INDEX_TTL_SECONDS:
-            return _search_index_cache
+        built_at = _search_index_cache['built_at']
+        snapshot = {
+            'built_at': built_at,
+            'projects': _search_index_cache['projects'],
+            'trackers': _search_index_cache['trackers'],
+            'files': _search_index_cache['files'],
+        }
+        if built_at and now - built_at < SEARCH_INDEX_TTL_SECONDS:
+            return snapshot
+        if _search_index_rebuilding and built_at:
+            return snapshot
+        generation = _search_index_generation
+        started_rebuild = not _search_index_rebuilding
+        if started_rebuild:
+            _search_index_rebuilding = True
+
+    try:
         rebuilt = build_search_index()
-        _search_index_cache.update(rebuilt)
-        return _search_index_cache
+    finally:
+        if started_rebuild:
+            with _search_index_lock:
+                _search_index_rebuilding = False
+
+    with _search_index_lock:
+        if _search_index_generation == generation:
+            _search_index_cache.update(rebuilt)
+    return rebuilt
+
+
+def search_index_for_user(
+    index: dict,
+    query: str,
+    user: dict,
+    db: Session,
+    *,
+    limit: int = 10,
+) -> dict:
+    visible_project_ids = {
+        project.id
+        for project in list_visible_horizon_projects(db, user)
+    }
+    can_search_files = has_app_access(user, 'file_browser')
+    results: dict[str, list[dict]] = {'projects': [], 'trackers': [], 'files': []}
+
+    for project_id, title, status, title_lc in index.get('projects', ()):
+        if query in title_lc and project_id in visible_project_ids:
+            results['projects'].append({'id': project_id, 'title': title, 'status': status})
+            if len(results['projects']) >= limit:
+                break
+
+    for project_id, project_title, tracker_name, tracker_name_lc in index.get('trackers', ()):
+        if query in tracker_name_lc and project_id in visible_project_ids:
+            results['trackers'].append({
+                'id': f'{project_id}_{tracker_name}',
+                'name': tracker_name,
+                'projectId': project_id,
+                'projectTitle': project_title,
+            })
+            if len(results['trackers']) >= limit:
+                break
+
+    if can_search_files:
+        for filename_lc, filename, rel_path, folder in index.get('files', ()):
+            if query in filename_lc and check_folder_read_permission(user, rel_path):
+                results['files'].append({'path': rel_path, 'name': filename, 'folder': folder})
+                if len(results['files']) >= limit:
+                    break
+
+    return results
 
 
 def filter_search_index_for_user(index: dict, user: dict, db: Session) -> dict:
@@ -109,7 +176,9 @@ def filter_search_index_for_user(index: dict, user: dict, db: Session) -> dict:
 
 
 def invalidate_search_index() -> None:
+    global _search_index_generation
     with _search_index_lock:
+        _search_index_generation += 1
         _search_index_cache.update({
             'built_at': 0.0,
             'projects': [],

@@ -6,7 +6,12 @@ from fastapi import HTTPException
 from sqlalchemy import or_
 
 from app.services.media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, format_size, get_safe_path, needs_transcode
-from app.services.media_assets import escape_like_path, register_media_asset
+from app.services.media_assets import (
+    batch_existing_media_assets,
+    escape_like_path,
+    media_asset_matches_stat,
+    register_media_asset,
+)
 from app.services.project_access import verify_path_in_project
 from app.services.project_links import (
     build_linked_file_item,
@@ -105,8 +110,10 @@ def build_linked_folder_items(links: list, folder_path: str | None, *, include_c
 
     thumbnail_paths = folder_thumbnail_paths or set()
     storage_scope = link_storage_scope(link)
+    entries = sorted(source_dir.iterdir(), key=lambda item: (item.is_symlink() or not item.is_dir(), item.name.lower()))
+    file_entries: list[tuple[Path, str, str, object]] = []
     items: list[dict] = []
-    for entry in sorted(source_dir.iterdir(), key=lambda item: (item.is_symlink() or not item.is_dir(), item.name.lower())):
+    for entry in entries:
         if entry.is_symlink() or entry.name.startswith('.'):
             continue
         child_virtual_path = join_rel_path(normalized, entry.name).strip('/')
@@ -133,12 +140,38 @@ def build_linked_folder_items(links: list, folder_path: str | None, *, include_c
             folder_item['custom_thumbnail'] = child_virtual_path in thumbnail_paths
             items.append(folder_item)
             continue
+        file_entries.append((entry, child_virtual_path, child_source_path, entry.stat()))
 
-        stat = entry.stat()
+    existing_assets = (
+        batch_existing_media_assets(
+            db,
+            None if storage_scope == 'media_root' else project_id,
+            storage_scope,
+            [child_source_path for _entry, _vpath, child_source_path, _stat in file_entries],
+        )
+        if db is not None and file_entries
+        else {}
+    )
+    dirty = False
+    for entry, child_virtual_path, child_source_path, stat in file_entries:
         ext = entry.suffix.lower()
         is_video = ext in VIDEO_EXTENSIONS
         created_at = getattr(stat, 'st_birthtime', stat.st_ctime)
-        asset = register_media_asset(db, project_id, child_source_path, storage_scope=storage_scope, commit=False) if db is not None else None
+        asset = None
+        if db is not None:
+            existing = existing_assets.get(child_source_path.strip('/'))
+            if media_asset_matches_stat(existing, stat):
+                asset = existing
+            else:
+                asset = register_media_asset(
+                    db,
+                    project_id,
+                    child_source_path,
+                    storage_scope=storage_scope,
+                    commit=False,
+                    project_root=project_dir,
+                )
+                dirty = True
         items.append(build_linked_file_item(
             name=entry.name,
             virtual_path=child_virtual_path,
@@ -158,7 +191,7 @@ def build_linked_folder_items(links: list, folder_path: str | None, *, include_c
             media_asset_id=asset.id if asset else None,
             storage_scope=storage_scope,
         ))
-    if db is not None:
+    if db is not None and dirty:
         db.commit()
     return items
 
@@ -264,6 +297,8 @@ def _append_horizon_asset_zip_entries(
     except Exception:
         assets = query
 
+    project_root = resolve_horizon_project_root(db, project_id)
+    media_root = None
     for asset in assets:
         asset_path = normalize_virtual_path(getattr(asset, 'file_path', ''))
         if not asset_path:
@@ -277,8 +312,18 @@ def _append_horizon_asset_zip_entries(
                 continue
         else:
             rel_arc = PurePosixPath(asset_path)
-        full_path, _cache_key, scope = resolve_media_asset_path(asset, project_id=project_id, db=db)
-        boundary = get_safe_path('') if scope == 'media_root' else resolve_horizon_project_root(db, project_id)
+        full_path, _cache_key, scope = resolve_media_asset_path(
+            asset,
+            project_id=project_id,
+            db=db,
+            project_root=project_root,
+        )
+        if scope == 'media_root':
+            if media_root is None:
+                media_root = get_safe_path('')
+            boundary = media_root
+        else:
+            boundary = project_root
         if full_path and full_path.exists() and full_path.is_file():
             arcname = str(PurePosixPath(arc_root) / rel_arc) if rel_arc is not None else arc_root
             entries.extend(collect_boundary_zip_entries(

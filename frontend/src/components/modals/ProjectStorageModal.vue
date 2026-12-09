@@ -140,10 +140,15 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
-import api, { getApiErrorDetail, getApiErrorMessage } from '../../lib/api'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import api, { getApiErrorDetail, getApiErrorMessage, isCanceledRequest } from '../../lib/api'
+import { useDocumentVisible } from '../../composables/useDocumentVisible'
 import { VCheckbox, VModal, VModalHeader, VTabs } from '../primitives'
 import StorageFolderPicker from '../files/StorageFolderPicker.vue'
+
+const MIGRATION_MAX_WAIT_MS = 30 * 60 * 1000
+const MIGRATION_ERROR_DELAYS_MS = [1500, 3000, 5000, 10000]
+const MIGRATION_MAX_CONSECUTIVE_ERRORS = 10
 
 const props = defineProps({
   show: { type: Boolean, default: false },
@@ -161,8 +166,58 @@ const copyInternalFiles = ref(false)
 const plan = ref({})
 const result = ref(null)
 const migrationProgress = ref(null)
+const documentVisible = useDocumentVisible()
 const busy = ref(false)
 const error = ref('')
+let disposed = false
+let migrationController = null
+let migrationWaitCleanup = null
+
+function abortMigrationPolling() {
+  migrationWaitCleanup?.()
+  migrationWaitCleanup = null
+  migrationController?.abort()
+  migrationController = null
+}
+
+function waitForMigrationTick(delayMs, signal) {
+  return new Promise((resolve) => {
+    if (disposed || signal?.aborted) {
+      resolve()
+      return
+    }
+    let timer = null
+    let stopVisibilityWatch = null
+    const finish = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
+      stopVisibilityWatch?.()
+      stopVisibilityWatch = null
+      signal?.removeEventListener('abort', finish)
+      if (migrationWaitCleanup === finish) migrationWaitCleanup = null
+      resolve()
+    }
+    migrationWaitCleanup = finish
+    signal?.addEventListener('abort', finish, { once: true })
+    const startTimer = () => {
+      if (timer !== null || disposed || signal?.aborted) return
+      timer = window.setTimeout(finish, delayMs)
+    }
+    if (documentVisible.value) {
+      startTimer()
+      return
+    }
+    stopVisibilityWatch = watch(documentVisible, (visible) => {
+      if (visible) {
+        stopVisibilityWatch?.()
+        stopVisibilityWatch = null
+        finish()
+      }
+    })
+  })
+}
 
 const isMissingMediaRelink = computed(() => actionMode.value === 'relink-media')
 const isMigration = computed(() => !isMissingMediaRelink.value && props.project?.uses_internal_storage && copyInternalFiles.value)
@@ -292,25 +347,53 @@ async function runDryRun() {
 }
 
 async function commit() {
+  abortMigrationPolling()
+  const controller = new AbortController()
+  migrationController = controller
   busy.value = true
   error.value = ''
   try {
-    const { data } = await api.post(endpoint(), payload(false))
+    const { data } = await api.post(endpoint(), payload(false), { signal: controller.signal })
+    if (disposed || controller.signal.aborted) return
     if (isMigration.value && data.job_id) {
       migrationProgress.value = data
-      while (true) {
-        await new Promise(resolve => window.setTimeout(resolve, 700))
-        const { data: status } = await api.get(`${endpoint()}/status`, { params: { job_id: data.job_id } })
-        migrationProgress.value = status
-        if (status.status === 'error') {
-          const message = typeof status.error === 'string' ? status.error : status.error?.message
-          throw new Error(message || 'Project migration failed.')
+      const startedAt = Date.now()
+      let consecutiveErrors = 0
+      while (!disposed && !controller.signal.aborted) {
+        if (Date.now() - startedAt > MIGRATION_MAX_WAIT_MS) {
+          throw new Error('Project migration timed out. Check the project folder status and try again.')
         }
-        if (status.status === 'complete') {
-          result.value = status.result
-          plan.value = status.result
-          emit('updated', status.project)
-          break
+        const delayMs = consecutiveErrors > 0
+          ? MIGRATION_ERROR_DELAYS_MS[Math.min(consecutiveErrors - 1, MIGRATION_ERROR_DELAYS_MS.length - 1)]
+          : 700
+        await waitForMigrationTick(delayMs, controller.signal)
+        if (disposed || controller.signal.aborted) return
+        try {
+          const { data: status } = await api.get(`${endpoint()}/status`, {
+            params: { job_id: data.job_id },
+            signal: controller.signal,
+            skipConnectionRecovery: true,
+          })
+          if (disposed || controller.signal.aborted) return
+          consecutiveErrors = 0
+          migrationProgress.value = status
+          if (status.status === 'error') {
+            const message = typeof status.error === 'string' ? status.error : status.error?.message
+            throw new Error(message || 'Project migration failed.')
+          }
+          if (status.status === 'complete') {
+            result.value = status.result
+            plan.value = status.result
+            emit('updated', status.project)
+            break
+          }
+        } catch (pollError) {
+          if (disposed || isCanceledRequest(pollError, controller.signal)) return
+          if (pollError?.response && [400, 401, 403, 404, 409, 410, 422].includes(pollError.response.status)) {
+            throw pollError
+          }
+          consecutiveErrors += 1
+          if (consecutiveErrors >= MIGRATION_MAX_CONSECUTIVE_ERRORS) throw pollError
         }
       }
     } else {
@@ -319,12 +402,14 @@ async function commit() {
       emit('updated', data.project)
     }
   } catch (requestError) {
+    if (disposed || isCanceledRequest(requestError, controller.signal)) return
     const detail = getApiErrorDetail(requestError)
     error.value = typeof detail === 'string' ? detail : detail?.message || (isMissingMediaRelink.value ? 'Missing media could not be relinked.' : 'Project storage could not be updated.')
     if (detail?.plan) plan.value = detail.plan
     else if (!isMigration.value) stage.value = 'choose'
   } finally {
-    busy.value = false
+    if (migrationController === controller) migrationController = null
+    if (!disposed) busy.value = false
   }
 }
 
@@ -355,6 +440,11 @@ const commitLabel = computed(() => {
 watch(() => [props.show, props.mode, props.project?.id, props.roots.length], ([show]) => {
   if (show && !busy.value) reset()
 }, { immediate: true })
+
+onBeforeUnmount(() => {
+  disposed = true
+  abortMigrationPolling()
+})
 </script>
 
 <style scoped>

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from ipaddress import ip_address
 
 from fastapi import HTTPException, Request
@@ -11,6 +12,11 @@ from app.config import get_settings
 
 # A runaway agent loop must not starve the server or other people's agents.
 AGENT_REQUEST_LIMIT = '600/minute'
+
+
+@lru_cache(maxsize=64)
+def _parse_limit(limit_value: str):
+    return parse(limit_value)
 
 
 def client_rate_limit_key(request: Request) -> str:
@@ -55,12 +61,12 @@ limiter = Limiter(key_func=client_rate_limit_key)
 def agent_request_allowed(agent_key_id: str) -> bool:
     if not limiter.enabled:
         return True
-    return limiter.limiter.hit(parse(AGENT_REQUEST_LIMIT), 'agent-requests', f'agent:{agent_key_id}')
+    return limiter.limiter.hit(_parse_limit(AGENT_REQUEST_LIMIT), 'agent-requests', f'agent:{agent_key_id}')
 
 
 def enforce_rate_limit(request: Request, limit_value: str, *, scope: str) -> None:
     """Apply a small fixed-window limit without wrapping FastAPI endpoints."""
     if not limiter.enabled:
         return
-    if not limiter.limiter.hit(parse(limit_value), scope, client_rate_limit_key(request)):
+    if not limiter.limiter.hit(_parse_limit(limit_value), scope, client_rate_limit_key(request)):
         raise HTTPException(status_code=429, detail='Rate limit exceeded')

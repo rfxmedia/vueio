@@ -17,6 +17,9 @@ export function useProjectTeamManagement({
   const saving = ref(false)
   const addUserId = ref('')
   const addRole = ref('viewer')
+  let loadInFlight = null
+  let loadInFlightProjectId = ''
+  let loadInFlightForce = false
 
   const members = computed(() => options.value.filter(candidate => candidate?.is_member))
   const assignmentCandidates = computed(() => options.value.filter(candidate => candidate?.id))
@@ -31,32 +34,58 @@ export function useProjectTeamManagement({
     if (optionsProjectId.value === projectId) return
     options.value = []
     optionsProjectId.value = ''
+    if (loadInFlightProjectId !== projectId) {
+      loadInFlight = null
+      loadInFlightProjectId = ''
+      loadInFlightForce = false
+    }
   }
 
   async function loadOptions(force = false) {
     const project = activeProject.value
     if (shareMode.value || !project) return []
+    const projectId = project.id || ''
     if (!canAssignShots.value && !canManageProjectTeam.value) {
       options.value = []
-      optionsProjectId.value = project.id || ''
+      optionsProjectId.value = projectId
       return []
     }
-    if (!force && optionsProjectId.value === project.id && options.value.length) return options.value
+    if (!force && optionsProjectId.value === projectId && options.value.length) return options.value
+    if (loadInFlight && loadInFlightProjectId === projectId && (!force || loadInFlightForce)) {
+      return loadInFlight
+    }
 
     loading.value = true
-    try {
-      const { data } = await api.get(`/api/horizons/projects/${project.id}/grant-candidates`)
-      options.value = data.candidates || []
-      optionsProjectId.value = project.id || ''
-      return options.value
-    } catch (error) {
-      console.error('Failed to load project team options')
-      options.value = []
-      optionsProjectId.value = project.id || ''
-      return []
-    } finally {
-      loading.value = false
-    }
+    const request = (async () => {
+      try {
+        const { data } = await api.get(`/api/horizons/projects/${projectId}/grant-candidates`)
+        const candidates = data.candidates || []
+        if ((activeProject.value?.id || '') === projectId) {
+          options.value = candidates
+          optionsProjectId.value = projectId
+        }
+        return candidates
+      } catch (error) {
+        console.error('Failed to load project team options')
+        if ((activeProject.value?.id || '') === projectId) {
+          options.value = []
+          optionsProjectId.value = projectId
+        }
+        return []
+      } finally {
+        if (loadInFlight === request) {
+          loadInFlight = null
+          loadInFlightProjectId = ''
+          loadInFlightForce = false
+          loading.value = false
+        }
+      }
+    })()
+
+    loadInFlight = request
+    loadInFlightProjectId = projectId
+    loadInFlightForce = force
+    return request
   }
 
   async function refreshProjectTeam(project) {

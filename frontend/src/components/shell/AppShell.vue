@@ -318,10 +318,8 @@
 </template>
 
 <script setup>
-import { computed, watch } from 'vue'
-import AppNavigator from './AppNavigator.vue'
-import GlobalActivityTray from './GlobalActivityTray.vue'
-import { useContextNavigator } from '../../composables/useContextNavigator'
+import { computed, defineAsyncComponent, watch } from 'vue'
+import { provideContextNavigator } from '../../composables/useContextNavigator'
 import { useProjectTrackerSelectionStore } from '../../ownership/projectTrackerSelection'
 import { useSessionAuthStore } from '../../ownership/sessionAuth'
 import { useShareAccessContext } from '../../ownership/shareAccessContext'
@@ -333,6 +331,9 @@ import { useTrackerStore } from '../../ownership/tracker'
 import { useViewerStore } from '../../ownership/viewer'
 import { useUpdateStatusStore } from '../../ownership/updateStatus'
 import { identityColorStyle } from '../../utils/semanticColors'
+
+const AppNavigator = defineAsyncComponent(() => import('./AppNavigator.vue'))
+const GlobalActivityTray = defineAsyncComponent(() => import('./GlobalActivityTray.vue'))
 
 const { currentProject, currentTracker } = useProjectTrackerSelectionStore()
 const { currentUser, showLogin, canAccessFileBrowser, openChangePassword: openSessionChangePassword, logout } = useSessionAuthStore()
@@ -369,7 +370,7 @@ const showMediaSequenceNav = computed(() => (
 const { canShareFromNav, shareFromNav } = useShareManagementStore()
 const { updateAvailable, latestVersion, check: checkForUpdates } = useUpdateStatusStore()
 
-const { hasNavigator, navigatorOpen, navigatorFloating, setNavigatorOpen, toggleNavigator } = useContextNavigator()
+const { hasNavigator, navigatorOpen, navigatorFloating, setNavigatorOpen, toggleNavigator } = provideContextNavigator()
 const showNavigatorToggle = computed(() => showDesktopSidebar.value && hasNavigator.value)
 
 const breadcrumbTrail = computed(() => breadcrumbs.value.slice(-3))

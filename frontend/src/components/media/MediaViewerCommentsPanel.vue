@@ -10,14 +10,29 @@
       <div
         v-for="(comment, commentIndex) in commentsWithSegments"
         :key="comment.id"
+        v-memo="[
+          comment,
+          commentIndex,
+          threadEditingId(comment),
+          threadActivityFocusId(comment),
+          isViewingPdf,
+          isViewingImage,
+          isViewingModel,
+          modelAnimated,
+          canDeleteAnyComment,
+          currentUser?.id,
+          currentUser?.username,
+          shareMode,
+          formatTimecode,
+          getCommentAttachmentUrl,
+          isReplyComposerFor(comment) ? {} : null,
+        ]"
         class="comment comment-thread"
         :class="{ resolved: comment.resolved, 'has-annotation': comment.annotation_data, 'has-replies': comment.replies && comment.replies.length, 'is-activity-focus': isActivityFocusComment(comment) }"
         :data-comment-id="comment.id"
         @click="handleCommentClick(comment)"
       >
-        <div
-          class="comment-entry comment-main"
-        >
+        <div class="comment-entry comment-main">
           <span class="comment-avatar" :style="getAvatarStyle(comment.user_name)" aria-hidden="true">{{ getInitials(comment.user_name) }}</span>
 
           <div class="comment-body">
@@ -246,8 +261,8 @@
             </div>
             <VoiceRecordingStatus
               v-if="voiceRecorderState === 'recording' && !!replyTarget"
-              :levels="voiceRecorderLevels"
-              :elapsed="voiceRecorderElapsed"
+              :levels="voiceRecorderLevelsRef?.value ?? voiceRecorderLevels"
+              :elapsed="voiceRecorderElapsedRef?.value ?? voiceRecorderElapsed"
               @stop="stopVoiceRecording"
               @cancel="cancelVoiceRecording"
             />
@@ -400,8 +415,8 @@
         />
         <VoiceRecordingStatus
           v-if="voiceRecorderState === 'recording' && !replyTarget"
-          :levels="voiceRecorderLevels"
-          :elapsed="voiceRecorderElapsed"
+          :levels="voiceRecorderLevelsRef?.value ?? voiceRecorderLevels"
+          :elapsed="voiceRecorderElapsedRef?.value ?? voiceRecorderElapsed"
           @stop="stopVoiceRecording"
           @cancel="cancelVoiceRecording"
         />
@@ -448,7 +463,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, shallowRef, toRefs, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, toRefs, watch } from 'vue'
 import { commentMentionMarker, useCommentMentionAutocomplete } from '../../composables/useCommentMentionAutocomplete'
 import { useOutsideClick } from '../../composables/useOutsideClick'
 import { getPdfAnnotationTarget } from '../../lib/annotations'
@@ -483,6 +498,8 @@ const props = defineProps({
   voiceRecorderSupported: { type: Boolean, default: false },
   voiceRecorderElapsed: { type: Number, default: 0 },
   voiceRecorderLevels: { type: Array, default: () => [] },
+  voiceRecorderElapsedRef: { type: Object, default: null },
+  voiceRecorderLevelsRef: { type: Object, default: null },
   drawingColors: { type: Array, default: () => [] },
   drawingColor: { type: String, default: '#ffffff' },
   isDrawingMode: { type: Boolean, default: false },
@@ -534,6 +551,8 @@ const {
   voiceRecorderSupported,
   voiceRecorderElapsed,
   voiceRecorderLevels,
+  voiceRecorderElapsedRef,
+  voiceRecorderLevelsRef,
   drawingColors,
   drawingColor,
   isDrawingMode,
@@ -636,6 +655,20 @@ function isReplyComposerFor(comment) {
 
 function isActivityFocusComment(comment) {
   return String(props.activityFocusCommentId || '') === String(comment?.id || '')
+}
+
+function threadEditingId(comment) {
+  const activeId = editingCommentId.value
+  if (activeId == null) return null
+  if (comment?.id === activeId) return activeId
+  return (comment?.replies || []).some(reply => reply?.id === activeId) ? activeId : null
+}
+
+function threadActivityFocusId(comment) {
+  const focusId = String(props.activityFocusCommentId || '')
+  if (!focusId) return ''
+  if (String(comment?.id || '') === focusId) return focusId
+  return (comment?.replies || []).some(reply => String(reply?.id || '') === focusId) ? focusId : ''
 }
 
 function updateNewComment(event, composer) {
@@ -859,16 +892,45 @@ function pendingAttachmentIcon(attachment) {
   return '#icon-file'
 }
 
+let textareaResizeFrame = 0
+const pendingResizeTextareas = new Set()
+
+function flushCommentTextareaResizes() {
+  textareaResizeFrame = 0
+  if (!pendingResizeTextareas.size) return
+  const targets = Array.from(pendingResizeTextareas)
+  pendingResizeTextareas.clear()
+  for (const target of targets) {
+    if (target?.isConnected) target.style.height = 'auto'
+  }
+  const heights = targets.map(target => (target?.isConnected ? target.scrollHeight : 0))
+  for (let i = 0; i < targets.length; i += 1) {
+    if (targets[i]?.isConnected && heights[i] > 0) {
+      targets[i].style.height = `${heights[i]}px`
+    }
+  }
+}
+
 function resizeCommentTextarea(target) {
   if (!target) return
-  target.style.height = 'auto'
-  target.style.height = `${target.scrollHeight}px`
+  pendingResizeTextareas.add(target)
+  if (!textareaResizeFrame) {
+    textareaResizeFrame = window.requestAnimationFrame(flushCommentTextareaResizes)
+  }
 }
 
 function resizeActiveCommentTextareas() {
-  const textareas = [topLevelCommentTextarea.value, replyCommentTextarea.value]
-  textareas.forEach(resizeCommentTextarea)
+  if (topLevelCommentTextarea.value) resizeCommentTextarea(topLevelCommentTextarea.value)
+  if (replyCommentTextarea.value) resizeCommentTextarea(replyCommentTextarea.value)
 }
+
+onBeforeUnmount(() => {
+  if (textareaResizeFrame) {
+    window.cancelAnimationFrame(textareaResizeFrame)
+    textareaResizeFrame = 0
+  }
+  pendingResizeTextareas.clear()
+})
 
 function mentionOpenFor(composer) {
   return mentionOpen.value && activeMentionComposer.value === composer

@@ -991,7 +991,6 @@
   white-space: nowrap;
 }
 
-* { box-sizing: border-box; margin: 0; padding: 0; }
 html, body, #app { height: 100%; overflow: hidden; }
 body { background: var(--v-bg-base); color: var(--v-text); font-family: var(--v-font); font-size: var(--v-text-base); -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 /* One keyboard focus ring for controls that do not draw their own. */
@@ -2188,10 +2187,6 @@ body.v-modal-open {
   height: var(--v-icon-btn-size-lg);
 }
 
-.v-btn-block {
-  width: 100%;
-}
-
 .v-btn-active {
   border-color: var(--v-control-border-active);
   background: var(--v-control-bg-active);
@@ -2414,19 +2409,12 @@ textarea.v-input::placeholder {
   border-bottom: 1px solid var(--v-surface-border-soft);
 }
 
-.v-tabs--segmented,
-.v-tabs--chip {
+.v-tabs--segmented {
   padding: var(--v-space-1);
   border-radius: var(--v-button-radius);
   border: 1px solid var(--v-control-border);
   background: var(--v-surface-inset);
   box-shadow: var(--v-surface-shadow-inset);
-}
-
-.v-tabs--chip {
-  padding: 0;
-  border: none;
-  background: transparent;
 }
 
 .v-tab-btn {
@@ -2453,19 +2441,6 @@ textarea.v-input::placeholder {
 .v-tabs--rail .v-tab-btn {
   min-height: 32px;
   border-radius: var(--v-button-radius);
-}
-
-.v-tabs--chip .v-tab-btn {
-  min-height: 30px;
-  padding: 0 12px;
-  border-radius: var(--v-button-radius);
-  border-color: var(--v-control-border);
-  background: var(--v-control-bg);
-  box-shadow: var(--v-surface-shadow-inset);
-  font-family: var(--v-font);
-  font-size: var(--v-text-2xs);
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
 }
 
 .v-tab-btn:hover:not(:disabled) {
@@ -2505,7 +2480,6 @@ textarea.v-input::placeholder {
 }
 
 .v-view-toggle-btn,
-.v-filter,
 .v-chip,
 .v-control-pill,
 .v-icon-action {
@@ -2721,7 +2695,6 @@ textarea.v-input::placeholder {
   border-top: 1px solid var(--v-border);
 }
 
-.v-filter,
 .v-chip,
 .v-control-pill {
   display: inline-flex;
@@ -2736,15 +2709,10 @@ textarea.v-input::placeholder {
   cursor: pointer;
 }
 
-.v-filter {
-  color: var(--v-text);
-}
-
 .v-chip {
   color: var(--v-text-secondary);
 }
 
-.v-filter:hover,
 .v-chip:hover,
 button.v-control-pill:hover {
   border-color: var(--v-control-border-hover);
@@ -3329,8 +3297,7 @@ button.v-overlay-pill:hover {
     border-radius: var(--v-radius-md);
   }
 
-  .v-tabs--segmented,
-  .v-tabs--chip {
+  .v-tabs--segmented {
     width: 100%;
     justify-content: stretch;
   }

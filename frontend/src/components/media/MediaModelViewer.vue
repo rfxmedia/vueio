@@ -125,6 +125,8 @@ import { computed, nextTick, onMounted, onBeforeUnmount, reactive, ref, shallowR
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { VMenu } from '../primitives'
+import api, { getApiErrorMessage, isCanceledRequest } from '../../lib/api'
+import { previewPollDelay } from '../../composables/useViewerMediaCore'
 import { createModelEnvironment, decodeModelFrame, disposeModel, fetchModelBytes, loadModel } from '../../lib/modelPreview'
 import { ContactShadow, captureThumbnail, clipCamera, createModelRenderer, frameModel, modelBackdrop } from '../../lib/modelStage'
 import { announceModelThumbnail, holdModelThumbnails, modelPreviewUrl, uploadModelThumbnail } from '../../lib/modelThumbnails'
@@ -172,9 +174,10 @@ const viewportStyle = computed(() => {
   const width = Math.min(stageSize.width, stageSize.height * aspect)
   return { width: `${width}px`, height: `${width / aspect}px`, flex: 'none' }
 })
+const MAX_MANIFEST_POLL_ATTEMPTS = 180
 let renderer, scene, camera, controls, root, mixer, action, environment, shadow, observer, contextLossExtension
-let animationFrame = 0, pollTimer = 0, lastTick = 0
-let pendingSeek = null, loadingFrame = false, polling = false, shadowDirty = true
+let animationFrame = 0, pollTimer = 0, lastTick = 0, manifestPollAttempt = 0
+let pendingSeek = null, loadingFrame = false, polling = false, pendingHiddenPoll = false, shadowDirty = true
 const controller = new AbortController()
 let manifest = null, disposed = false, pendingFocus = null
 let center = new THREE.Vector3(), radius = 1
@@ -435,16 +438,46 @@ async function contextRestored() {
   resize()
   if (!ready.value) void pollManifest()
 }
-function visibilityChanged() { pause(); if (document.hidden) cancelAnimationFrame(animationFrame); animationFrame = 0; if (!document.hidden) { requestRender(); if (preparation.value) void pollManifest() } }
+function visibilityChanged() {
+  pause()
+  if (document.hidden) {
+    cancelAnimationFrame(animationFrame)
+    animationFrame = 0
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = 0
+      pendingHiddenPoll = true
+    }
+    return
+  }
+  requestRender()
+  if ((preparation.value || pendingHiddenPoll) && !error.value) {
+    pendingHiddenPoll = false
+    void pollManifest()
+  }
+}
 async function pollManifest(retry = false) {
+  if (retry) manifestPollAttempt = 0
   if (polling || disposed) return
+  if (document.hidden) {
+    pendingHiddenPoll = true
+    clearTimeout(pollTimer)
+    pollTimer = 0
+    return
+  }
+  pendingHiddenPoll = false
   polling = true
   clearTimeout(pollTimer)
+  pollTimer = 0
   try {
-    const response = await fetch(modelPreviewUrl(props.sourceUrl, 'manifest'), { method: retry ? 'POST' : 'GET', credentials: 'same-origin', signal: controller.signal })
-    const data = await response.json()
-    if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'The preview could not be opened.')
-    if (data.status === 'error') throw new Error(data.error)
+    const response = await api.request({
+      url: modelPreviewUrl(props.sourceUrl, 'manifest'),
+      method: retry ? 'POST' : 'GET',
+      signal: controller.signal,
+      skipConnectionRecovery: true,
+    })
+    const data = response.data
+    if (data?.status === 'error') throw new Error(data.error || 'The preview could not be opened.')
     manifest = data
     preparation.value = data.format === 'abc' && data.status !== 'complete'
     progress.value = data.progress ?? null
@@ -472,16 +505,29 @@ async function pollManifest(retry = false) {
       if (pendingFocus) { const comment = pendingFocus; pendingFocus = null; await focusComment(comment) }
     }
     void pumpFrames()
-    if (preparation.value && !document.hidden) pollTimer = setTimeout(() => { void pollManifest() }, 1500)
+    if (preparation.value) {
+      if (manifestPollAttempt >= MAX_MANIFEST_POLL_ATTEMPTS) {
+        preparation.value = false
+        warning.value = 'Preparing this 3D preview is taking longer than expected. Reload to check again.'
+      } else if (document.hidden) {
+        pendingHiddenPoll = true
+      } else {
+        pollTimer = setTimeout(() => {
+          pollTimer = 0
+          void pollManifest()
+        }, previewPollDelay(manifestPollAttempt++))
+      }
+    }
   } catch (failure) {
-    if (failure.name !== 'AbortError') {
+    if (!isCanceledRequest(failure, controller.signal)) {
+      const message = getApiErrorMessage(failure, 'The preview could not be opened.')
       preparation.value = false
       pendingSeek?.resolve(false)
       pendingSeek = null
       buffering.value = false
       pause()
-      if (ready.value) warning.value = failure.message
-      else error.value = failure.message
+      if (ready.value) warning.value = message
+      else error.value = message
     }
   } finally { polling = false }
 }
@@ -582,7 +628,7 @@ defineExpose({ captureView, focusComment, pause, getViewportRect: () => viewport
 .model-overlay { position: absolute; top: var(--v-space-3); left: var(--v-space-3); right: var(--v-space-3); z-index: 3; display: flex; align-items: flex-start; justify-content: space-between; gap: var(--v-space-2); pointer-events: none; }
 .model-overlay__start, .model-overlay__end { display: flex; flex-wrap: wrap; gap: var(--v-space-2); min-width: 0; }
 .model-overlay__end { justify-content: flex-end; }
-.model-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; max-width: 100%; padding: 4px 11px; border: 1px solid color-mix(in srgb, var(--v-text) 10%, transparent); border-radius: var(--v-radius-full); background: color-mix(in srgb, var(--v-bg-black) 74%, transparent); color: var(--v-text-secondary); font-size: var(--v-text-sm); font-weight: 500; line-height: 1.3; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.3); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+.model-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; max-width: 100%; padding: 4px 11px; border: 1px solid color-mix(in srgb, var(--v-text) 10%, transparent); border-radius: var(--v-radius-full); background: color-mix(in srgb, var(--v-bg-black) 88%, var(--v-surface-panel)); color: var(--v-text-secondary); font-size: var(--v-text-sm); font-weight: 500; line-height: 1.3; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.3); }
 .model-chip .icon { flex: 0 0 auto; width: 13px; height: 13px; }
 .model-chip.is-action { color: var(--v-text); font-weight: 600; cursor: pointer; pointer-events: auto; transition: border-color var(--v-transition-fast), background var(--v-transition-fast); }
 .model-chip.is-action:hover { border-color: color-mix(in srgb, var(--v-text) 20%, transparent); background: color-mix(in srgb, var(--v-bg-black) 58%, var(--v-surface-panel)); }

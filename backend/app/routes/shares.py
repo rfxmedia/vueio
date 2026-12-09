@@ -11,6 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, Form, Header, H
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.db import get_db
@@ -75,6 +76,7 @@ from app.services.uploads import (
     cancel_authorized_upload_session,
     create_authorized_upload_session,
     find_upload_item,
+    get_authorized_upload_item,
     get_authorized_upload_session,
     read_limited_upload_chunk,
     serialize_upload_patch_response,
@@ -732,18 +734,23 @@ async def unlock_share(
         scope='public-share-password',
     )
     data = await _read_share_unlock_request(request)
-    share = validate_share(
-        share_id,
-        data.password,
-        db,
-        ['file', 'folder', 'project-file', 'project-folder', 'project', 'tracker', 'page', 'sandbox'],
-        track_access=False,
-        allow_file_request=True,
-        allow_password_auth=True,
-    )
+
+    def _unlock():
+        share = validate_share(
+            share_id,
+            data.password,
+            db,
+            ['file', 'folder', 'project-file', 'project-folder', 'project', 'tracker', 'page', 'sandbox'],
+            track_access=False,
+            allow_file_request=True,
+            allow_password_auth=True,
+        )
+        return issue_share_access_token(share), _share_access_payload(share)
+
+    token, payload = await run_in_threadpool(_unlock)
     response.set_cookie(
         key='vueio_share_access',
-        value=issue_share_access_token(share),
+        value=token,
         max_age=60 * 60,
         path='/api',
         secure=settings.SESSION_COOKIE_SECURE,
@@ -751,7 +758,7 @@ async def unlock_share(
         samesite='strict',
     )
     response.headers['Cache-Control'] = 'no-store'
-    return _share_access_payload(share)
+    return payload
 
 
 @router.post('/api/projects/{project_id}/share', summary='Share a project, tracker or page')
@@ -1291,7 +1298,12 @@ def update_shared_shot_status(share_id: str, tracker_name: str, shot_id: str, da
     )
     result = ShotCommandService(db).update_shot(command_ctx, shot, status=data.status, fields_set={'status'})
     for tracker_id in result.stats_dirty_tracker_ids:
-        refresh_horizon_tracker_stats_cache(db, get_horizon_tracker_by_ref(db, share.project_id, tracker_id), commit=False)
+        refresh_horizon_tracker_stats_cache(
+            db,
+            get_horizon_tracker_by_ref(db, share.project_id, tracker_id),
+            commit=False,
+            recompute_duration=False,
+        )
     db.commit()
     return {'status': 'updated', 'shot_id': shot_id, 'new_status': data.status}
 
@@ -1446,22 +1458,40 @@ async def patch_shared_upload_item(
     db: Session = Depends(get_db),
 ):
     enforce_rate_limit(request, settings.PUBLIC_UPLOAD_CHUNK_RATE_LIMIT, scope='public-upload-chunk')
-    share = _require_uploadable_share(share_id, db, share_token=share_token)
-    upload_scope = AuthorizedUploadScope(scope_type=UPLOAD_SCOPE_SHARED, root_dir=settings.MEDIA_ROOT.resolve(), base_path='', share_id=share.id)
-    session, items = get_authorized_upload_session(db, upload_scope, session_id=session_id)
-    item = find_upload_item(items, item_id)
-    root_dir, _base_path = _resolve_shared_upload_context(share, session.base_path, db)
-    upload_scope = AuthorizedUploadScope(scope_type=UPLOAD_SCOPE_SHARED, root_dir=root_dir, base_path=session.base_path, share_id=share.id)
+
+    def _prepare():
+        share = _require_uploadable_share(share_id, db, share_token=share_token)
+        lookup_scope = AuthorizedUploadScope(
+            scope_type=UPLOAD_SCOPE_SHARED,
+            root_dir=settings.MEDIA_ROOT.resolve(),
+            base_path='',
+            share_id=share.id,
+        )
+        session, item = get_authorized_upload_item(db, lookup_scope, session_id=session_id, item_id=item_id)
+        root_dir, _base_path = _resolve_shared_upload_context(share, session.base_path, db)
+        upload_scope = AuthorizedUploadScope(
+            scope_type=UPLOAD_SCOPE_SHARED,
+            root_dir=root_dir,
+            base_path=session.base_path,
+            share_id=share.id,
+        )
+        return upload_scope, session, item
+
+    upload_scope, session, item = await run_in_threadpool(_prepare)
     chunk = await read_limited_upload_chunk(request)
-    session, _items, item = append_authorized_upload_chunk(
-        db,
-        upload_scope,
-        session=session,
-        item=item,
-        offset=upload_offset,
-        chunk=chunk,
-    )
-    return serialize_upload_patch_response(session, item)
+
+    def _append():
+        updated_session, _items, updated_item = append_authorized_upload_chunk(
+            db,
+            upload_scope,
+            session=session,
+            item=item,
+            offset=upload_offset,
+            chunk=chunk,
+        )
+        return serialize_upload_patch_response(updated_session, updated_item)
+
+    return await run_in_threadpool(_append)
 
 
 @router.delete('/api/share/{share_id}/uploads/{session_id}/items/{item_id}')

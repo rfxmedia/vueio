@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mimetypes
 import shutil
 import time
 from collections import deque
@@ -7,14 +8,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import HTTPException
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import TranscodeJob
 from app.runtime_state import executor, transcode_cancel_requested, transcode_processes, transcode_progress
-from app.services.media import get_video_info, is_video, needs_transcode
+from app.services.media import cached_file_response, get_video_info, is_video, needs_transcode
 from app.services.media_processing import MediaProcess
 from app.services.media_resolution import legacy_media_source_identities, source_signature, transcode_cache_path_for_identity
 from app.services.storage_capacity import ensure_data_capacity
@@ -307,13 +307,36 @@ def ensure_transcode_running(db: Session, *, job_key: str, input_path: Path, out
     return False
 
 
-def stream_file_response(full_path: Path, transcode_job_key: str, db: Session):
+_EXTRA_IMAGE_MIMES = {
+    '.webp': 'image/webp',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.avif': 'image/avif',
+    '.heic': 'image/heic',
+}
+
+
+def _resolve_file_media_type(full_path: Path, explicit: str | None = None) -> str | None:
+    cleaned = str(explicit or '').split(';', 1)[0].strip().lower()
+    if cleaned and cleaned != 'application/octet-stream':
+        return cleaned
+    ext = full_path.suffix.lower()
+    if ext in _EXTRA_IMAGE_MIMES:
+        return _EXTRA_IMAGE_MIMES[ext]
+    guessed = mimetypes.guess_type(full_path.name)[0]
+    return guessed or None
+
+
+def stream_file_response(full_path: Path, transcode_job_key: str, db: Session, *, media_type: str | None = None, request=None):
     if not full_path.exists():
         raise HTTPException(status_code=404, detail='File not found')
     if not is_video(full_path):
-        return FileResponse(full_path, filename=full_path.name)
+        resolved_type = _resolve_file_media_type(full_path, media_type)
+        return cached_file_response(full_path, request=request, filename=full_path.name, media_type=resolved_type)
     if not needs_transcode(full_path):
-        return FileResponse(full_path, media_type='video/mp4')
+        return cached_file_response(full_path, request=request, media_type='video/mp4')
 
     preview_job_key = mp4_job_key(transcode_job_key)
     touch_transcode_access(preview_job_key)
@@ -329,5 +352,10 @@ def stream_file_response(full_path: Path, transcode_job_key: str, db: Session):
             artifact_path=transcode_path,
         )
     if ensure_transcode_running(db, job_key=preview_job_key, input_path=full_path, output_path=transcode_path):
-        return FileResponse(transcode_path, media_type='video/mp4')
+        return cached_file_response(
+            transcode_path,
+            request=request,
+            media_type='video/mp4',
+            headers={'Cache-Control': 'private, max-age=3600'},
+        )
     return {'status': 'transcoding', 'message': 'Video is being converted...'}

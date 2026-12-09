@@ -4,7 +4,9 @@ const MiB = 1024 * 1024
 // Background renders parse the model on the page's main thread. Larger models,
 // and Alembic caches that need server processing, get a thumbnail when a
 // publisher opens them.
-const BACKGROUND_LIMITS = { glb: 64 * MiB, gltf: 64 * MiB, obj: 16 * MiB, stl: 16 * MiB, fbx: 8 * MiB }
+const BACKGROUND_LIMITS = { glb: 16 * MiB, gltf: 16 * MiB, obj: 16 * MiB, stl: 16 * MiB, fbx: 8 * MiB }
+const CONSTRAINED_BACKGROUND_LIMIT = 4 * MiB
+const SKIP_EFFECTIVE_TYPES = new Set(['slow-2g', '2g', '3g'])
 // Sources that on-screen thumbnails wait for, with the number of thumbnails.
 const wanted = new Map()
 const attempted = new Set()
@@ -13,8 +15,34 @@ let current = null
 let holds = 0
 let working = false
 
+function getNetworkConnection() {
+  return typeof navigator !== 'undefined' ? (navigator.connection || null) : null
+}
+
+function shouldSkipBackgroundDownload() {
+  const connection = getNetworkConnection()
+  if (!connection) return false
+  if (connection.saveData === true) return true
+  return SKIP_EFFECTIVE_TYPES.has(String(connection.effectiveType || '').toLowerCase())
+}
+
+function isConstrainedConnection() {
+  const connection = getNetworkConnection()
+  if (connection && Number.isFinite(connection.downlink) && connection.downlink > 0 && connection.downlink < 5) {
+    return true
+  }
+  if (typeof navigator !== 'undefined' && Number.isFinite(navigator.deviceMemory) && navigator.deviceMemory <= 4) {
+    return true
+  }
+  return false
+}
+
 export function fitsBackgroundRender(format, bytes) {
-  return bytes <= (BACKGROUND_LIMITS[format] || 0)
+  if (shouldSkipBackgroundDownload()) return false
+  const formatLimit = BACKGROUND_LIMITS[format] || 0
+  if (!formatLimit) return false
+  const limit = isConstrainedConnection() ? Math.min(formatLimit, CONSTRAINED_BACKGROUND_LIMIT) : formatLimit
+  return bytes <= limit
 }
 
 export function modelPreviewUrl(source, resource = 'manifest', extra = {}) {
@@ -74,6 +102,7 @@ export function watchModelThumbnails(listener) {
 }
 
 async function publish(source, signal) {
+  if (shouldSkipBackgroundDownload()) return false
   try {
     const response = await fetch(modelPreviewUrl(source, 'thumbnail'), { credentials: 'same-origin', signal, priority: 'low' })
     const state = response.ok ? await response.json() : {}
@@ -120,6 +149,7 @@ async function work() {
 
 // Returns a release function for when the thumbnail leaves the screen.
 export function requestModelThumbnail(thumbnailUrl) {
+  if (shouldSkipBackgroundDownload()) return () => {}
   const source = modelThumbnailSource(thumbnailUrl)
   if (!source) return () => {}
   if (current?.source === source) current.count++

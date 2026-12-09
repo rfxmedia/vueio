@@ -1,17 +1,26 @@
-import { computed, getCurrentScope, markRaw, onScopeDispose, reactive, ref, shallowRef } from 'vue'
-import api, { buildShareCredentialQuery, getApiErrorMessage } from '../lib/api'
+import { computed, getCurrentScope, markRaw, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue'
+import api, { buildShareCredentialQuery, getApiErrorMessage, isCanceledRequest } from '../lib/api'
 
 import { isSafePngDataUrl } from '../lib/annotations'
 import { buildCommentBatchTarget, chunkCommentTargets } from '../lib/commentTargets'
 import { readStoredString } from '../utils/storage'
 import { sanitizeUiText, textRendersMentionMarker } from '../utils/textSanitization'
 import { notify } from '../utils/toasts'
+import { useDocumentVisible } from './useDocumentVisible'
 import { useVoiceNoteRecorder } from './useVoiceNoteRecorder'
 
 const EMPTY_BRIEF_PREVIEW = 'No Instructions Yet'
 const LEGACY_EMPTY_COMMENT_PREVIEW = 'No comments yet.'
 const PENDING_TRANSCRIPTION_STATUSES = new Set(['queued', 'processing'])
 const INLINE_MENTION_LIMIT = 20
+const SAFE_ANNOTATION_URL_PATTERN = /^\/api\/comments\/\d+\/annotation\.png(?:\?.*)?$/
+const VOICE_TRANSCRIPT_DELAYS_MS = [2000, 4000, 8000, 15000]
+const VOICE_TRANSCRIPT_MAX_ATTEMPTS = 20
+
+function isSafeAnnotationSource(value) {
+  return isSafePngDataUrl(value)
+    || (typeof value === 'string' && SAFE_ANNOTATION_URL_PATTERN.test(value))
+}
 
 function getOptionalRefValue(source) {
   if (typeof source === 'function') return source()
@@ -81,7 +90,18 @@ function normalizeStoredCommenterName(value) {
   return name
 }
 
-function parseCommentAttachments(comment) {
+function resolveCommentAnnotationSource(comment, ctx) {
+  if (comment?.annotation_data) return comment.annotation_data
+  const url = typeof comment?.annotation_url === 'string' ? comment.annotation_url.trim() : ''
+  if (!url) return null
+  if (ctx?.shareMode?.value && ctx?.pendingShareId?.value && !url.includes('share_id=')) {
+    const query = buildShareCredentialQuery({ share_id: ctx.pendingShareId.value }, getShareCredential(ctx))
+    return query ? `${url}${url.includes('?') ? '&' : '?'}${query.slice(1)}` : url
+  }
+  return url
+}
+
+function parseCommentAttachments(comment, ctx = null) {
   let attachments = []
   const raw = comment?.attachments_data
   if (Array.isArray(raw)) {
@@ -94,9 +114,14 @@ function parseCommentAttachments(comment) {
     }
   }
   const replies = Array.isArray(comment?.replies)
-    ? comment.replies.map(parseCommentAttachments)
+    ? comment.replies.map(reply => parseCommentAttachments(reply, ctx))
     : []
-  return { ...comment, attachments, replies }
+  return {
+    ...comment,
+    annotation_data: resolveCommentAnnotationSource(comment, ctx),
+    attachments,
+    replies,
+  }
 }
 
 function hasPendingVoiceTranscription(commentThreads) {
@@ -125,8 +150,8 @@ function flattenCommentThreads(comments) {
   return flat
 }
 
-function nestCommentThreads(rawComments) {
-  const flat = flattenCommentThreads(rawComments || []).map((comment) => parseCommentAttachments(comment))
+function nestCommentThreads(rawComments, ctx = null) {
+  const flat = flattenCommentThreads(rawComments || []).map((comment) => parseCommentAttachments(comment, ctx))
   if (!flat.length) return []
 
   const byId = new Map(flat.map((comment) => [comment.id, comment]))
@@ -219,11 +244,14 @@ export function useMediaComments(ctx) {
   const replyTarget = ref(null)
   const voiceRecorder = useVoiceNoteRecorder()
 
+  const documentVisible = useDocumentVisible()
   const briefPreviewCache = reactive({})
   const briefPreviewLoading = reactive({})
   let briefPreviewRequestId = 0
   let commentRequestId = 0
+  let annotationLoadRequestId = 0
   let voiceTranscriptRefreshTimer = 0
+  let voiceTranscriptAttempts = 0
   let commentAbortController = null
   let briefPreviewAbortController = null
 
@@ -238,27 +266,39 @@ export function useMediaComments(ctx) {
     }
   })
 
-  function isCanceledRequest(error, signal = null) {
-    return signal?.aborted
-      || error?.name === 'CanceledError'
-      || error?.code === 'ERR_CANCELED'
-      || error?.name === 'AbortError'
-  }
-
-  function clearVoiceTranscriptRefresh() {
+  function clearVoiceTranscriptRefresh({ resetAttempts = false } = {}) {
     if (voiceTranscriptRefreshTimer) window.clearTimeout(voiceTranscriptRefreshTimer)
     voiceTranscriptRefreshTimer = 0
+    if (resetAttempts) voiceTranscriptAttempts = 0
   }
 
   function scheduleVoiceTranscriptRefresh() {
     clearVoiceTranscriptRefresh()
-    if (!hasPendingVoiceTranscription(comments.value)) return
+    if (!hasPendingVoiceTranscription(comments.value)) {
+      voiceTranscriptAttempts = 0
+      return
+    }
+    if (!documentVisible.value || voiceTranscriptAttempts >= VOICE_TRANSCRIPT_MAX_ATTEMPTS) return
+    const delay = VOICE_TRANSCRIPT_DELAYS_MS[Math.min(voiceTranscriptAttempts, VOICE_TRANSCRIPT_DELAYS_MS.length - 1)]
     const path = getCommentPath(ctx)
     voiceTranscriptRefreshTimer = window.setTimeout(() => {
       voiceTranscriptRefreshTimer = 0
-      if (path === getCommentPath(ctx)) void loadComments()
-    }, 2000)
+      if (!documentVisible.value || path !== getCommentPath(ctx)) return
+      voiceTranscriptAttempts += 1
+      void loadComments({ silentPoll: true })
+    }, delay)
   }
+
+  watch(documentVisible, (visible) => {
+    if (!visible) {
+      clearVoiceTranscriptRefresh()
+      return
+    }
+    if (hasPendingVoiceTranscription(comments.value) && voiceTranscriptAttempts < VOICE_TRANSCRIPT_MAX_ATTEMPTS && getCommentPath(ctx)) {
+      voiceTranscriptAttempts += 1
+      void loadComments({ silentPoll: true })
+    }
+  })
 
   function resetCommentDraft() {
     newComment.value = ''
@@ -271,9 +311,10 @@ export function useMediaComments(ctx) {
 
   function resetMediaCommentState() {
     commentRequestId += 1
+    annotationLoadRequestId += 1
     commentAbortController?.abort()
     commentAbortController = null
-    clearVoiceTranscriptRefresh()
+    clearVoiceTranscriptRefresh({ resetAttempts: true })
     comments.value = []
     resetCommentDraft()
     closeAttachmentLightbox()
@@ -465,40 +506,52 @@ export function useMediaComments(ctx) {
 
   function showAnnotationFromData(annotationData) {
     const preview = ctx.previewCanvas?.value
-    if (!preview || !isSafePngDataUrl(annotationData)) return
+    if (!preview || !isSafeAnnotationSource(annotationData)) return
 
     ctx.setupAnnotationCanvas?.()
+    const requestId = ++annotationLoadRequestId
 
     const img = new Image()
     img.onload = () => {
-      const previewCtx = preview.getContext('2d')
+      if (requestId !== annotationLoadRequestId) return
+      const activePreview = ctx.previewCanvas?.value
+      if (!activePreview) return
+      const previewCtx = activePreview.getContext('2d')
       if (!previewCtx) return
-      previewCtx.clearRect(0, 0, preview.width, preview.height)
-      previewCtx.drawImage(img, 0, 0, preview.width, preview.height)
+      previewCtx.clearRect(0, 0, activePreview.width, activePreview.height)
+      previewCtx.drawImage(img, 0, 0, activePreview.width, activePreview.height)
       showAnnotationPreview.value = true
     }
     img.src = annotationData
   }
 
-  async function loadComments() {
+  async function loadComments({ silentPoll = false } = {}) {
     const path = getCommentPath(ctx)
     if (!path) {
-      clearVoiceTranscriptRefresh()
+      clearVoiceTranscriptRefresh({ resetAttempts: true })
       return
     }
+    if (!silentPoll) voiceTranscriptAttempts = 0
     const requestId = ++commentRequestId
     commentAbortController?.abort()
     const controller = new AbortController()
     commentAbortController = controller
-    const query = buildShareCredentialQuery(buildCommentParams(ctx, { path, include_annotations: true }), getShareCredential(ctx))
+    const query = buildShareCredentialQuery(buildCommentParams(ctx, { path, include_annotations: false }), getShareCredential(ctx))
     try {
-      const { data } = await api.get(`/api/comments${query}`, { signal: controller.signal })
+      const { data } = await api.get(`/api/comments${query}`, {
+        signal: controller.signal,
+        ...(silentPoll ? { skipConnectionRecovery: true } : {}),
+      })
       if (requestId !== commentRequestId || path !== getCommentPath(ctx)) return
-      comments.value = nestCommentThreads(data)
+      comments.value = nestCommentThreads(data, ctx)
       scheduleVoiceTranscriptRefresh()
     } catch (error) {
       if (requestId !== commentRequestId || path !== getCommentPath(ctx)) return
       if (isCanceledRequest(error, controller.signal)) return
+      if (silentPoll) {
+        scheduleVoiceTranscriptRefresh()
+        return
+      }
       console.error('Failed to load comments')
       comments.value = []
     } finally {
@@ -548,6 +601,9 @@ export function useMediaComments(ctx) {
       if (requestId !== briefPreviewRequestId) return
       const item = items.find(candidate => candidate?.key === target.key)
       briefPreviewCache[target.key] = normalizeCommentPreview(item?.preview)
+      if (typeof item?.count === 'number' && Number.isFinite(item.count)) {
+        ctx.onCommentCountsLoaded?.({ [target.key]: item.count })
+      }
     } catch (error) {
       console.error('Failed to refresh tracker comment preview')
     } finally {
@@ -557,13 +613,7 @@ export function useMediaComments(ctx) {
 
   async function notifyTrackerActivityChanged() {
     const target = getCurrentMediaPreviewTarget()
-    const tracker = getOptionalRefValue(ctx.currentTracker)
-    const trackerTargets = getTrackerPreviewTargets(tracker)
-    if (target?.key && trackerTargets.some(candidate => candidate.key === target.key)) {
-      await loadTrackerBriefPreviews(tracker)
-    } else {
-      await refreshCurrentMediaPreview(target)
-    }
+    await refreshCurrentMediaPreview(target)
     if (typeof ctx.onTrackerActivityChanged !== 'function') return
     try {
       await ctx.onTrackerActivityChanged({
@@ -716,7 +766,7 @@ export function useMediaComments(ctx) {
           formData.append('linked_attachments', JSON.stringify(references))
         }
 
-        await api.post(`/api/comments/with-attachments${query}`, formData)
+        await api.post(`/api/comments/with-attachments${query}`, formData, { timeout: 120000 })
       } else {
         const commentTimestamp = modelView && !hasAnnotation ? (modelView.time || 0) : resolveCommentTimestamp(ctx, { hasAnnotation })
         await api.post(`/api/comments${query}`, {
@@ -753,6 +803,7 @@ export function useMediaComments(ctx) {
       if (comment.annotation_data) {
         showAnnotationFromData(comment.annotation_data)
       } else {
+        annotationLoadRequestId += 1
         ctx.clearAnnotationPreview?.()
       }
     } else {
@@ -813,7 +864,7 @@ export function useMediaComments(ctx) {
     return Array.from(targetMap.values())
   }
 
-  async function loadTrackerBriefPreviews(tracker) {
+  async function loadTrackerBriefPreviews(tracker, { signal = null, onCounts = null } = {}) {
     const targets = getTrackerPreviewTargets(tracker)
     if (!targets.length) return
 
@@ -822,6 +873,9 @@ export function useMediaComments(ctx) {
     briefPreviewAbortController?.abort()
     const controller = new AbortController()
     briefPreviewAbortController = controller
+    const abortFromCaller = () => controller.abort()
+    signal?.addEventListener('abort', abortFromCaller, { once: true })
+    if (signal?.aborted) controller.abort()
 
     const BATCH_CONCURRENCY = 2
     let nextChunkIndex = 0
@@ -836,14 +890,25 @@ export function useMediaComments(ctx) {
           const items = await requestCommentPreviews(chunk, controller.signal)
           if (requestId !== briefPreviewRequestId) return
           const byKey = new Map()
+          const counts = {}
+          let hasCounts = false
           for (const item of items) {
-            if (item?.key) byKey.set(item.key, normalizeCommentPreview(item.preview))
+            if (!item?.key) continue
+            byKey.set(item.key, normalizeCommentPreview(item.preview))
+            if (typeof item.count === 'number' && Number.isFinite(item.count)) {
+              counts[item.key] = item.count
+              hasCounts = true
+            }
           }
           for (const target of chunk) {
             const nextValue = byKey.get(target.key) || EMPTY_BRIEF_PREVIEW
             if (briefPreviewCache[target.key] !== nextValue) {
               briefPreviewCache[target.key] = nextValue
             }
+          }
+          if (hasCounts) {
+            onCounts?.(counts)
+            ctx.onCommentCountsLoaded?.(counts)
           }
         } catch (error) {
           if (isCanceledRequest(error, controller.signal)) return
@@ -865,6 +930,7 @@ export function useMediaComments(ctx) {
       const workerCount = Math.min(BATCH_CONCURRENCY, targetChunks.length)
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
     } finally {
+      signal?.removeEventListener('abort', abortFromCaller)
       if (briefPreviewAbortController === controller) briefPreviewAbortController = null
     }
   }

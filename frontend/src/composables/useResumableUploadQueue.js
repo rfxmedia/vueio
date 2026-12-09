@@ -1,4 +1,4 @@
-import { computed, ref, watch } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref, watch } from 'vue'
 import { getApiErrorDetail, getApiErrorMessage } from '../lib/api'
 import { formatSizeBytes } from '../utils/formatters'
 import { clamp } from '../utils/math'
@@ -11,6 +11,7 @@ const UPLOAD_CONCURRENCY = 3
 const UPLOAD_MAX_RETRIES = 4
 const UPLOAD_DROP_HANDLED_FLAG = '__vueioUploadDropHandled'
 const UPLOAD_BATCH_DEDUPE_TTL_MS = 2500
+const UPLOAD_PROGRESS_THROTTLE_MS = 150
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -201,6 +202,34 @@ export function useResumableUploadQueue({
   const uploadError = ref('')
   let uploadRefreshTimer = null
   const recentBatchFingerprints = new Map()
+  const progressThrottleState = new Map()
+
+  function getProgressState(item) {
+    let state = progressThrottleState.get(item.id)
+    if (!state) {
+      state = {
+        lastPublishedAt: 0,
+        lastTransferBytes: Number(item.bytesUploaded || 0),
+        lastTransferAt: 0,
+        pendingBytes: null,
+        timer: 0,
+      }
+      progressThrottleState.set(item.id, state)
+    }
+    return state
+  }
+
+  function clearItemProgressThrottle(item) {
+    if (!item?.id) return
+    const state = progressThrottleState.get(item.id)
+    if (!state) return
+    if (state.timer) {
+      clearTimeout(state.timer)
+      state.timer = 0
+    }
+    state.pendingBytes = null
+    progressThrottleState.delete(item.id)
+  }
 
   function updateItemTransferLabels(item) {
     if (!item) return
@@ -218,22 +247,51 @@ export function useResumableUploadQueue({
       : ''
   }
 
-  function updateItemTransferProgress(item, uploadedBytes, now = performance.now()) {
+  function commitItemTransferProgress(item, uploadedBytes, now = performance.now()) {
     if (!item) return
+    const state = getProgressState(item)
     const clampedUploaded = clamp(uploadedBytes || 0, 0, item.size || 0)
-    const previousBytes = Number(item.lastTransferBytes || 0)
-    const previousAt = Number(item.lastTransferAt || 0)
+    const previousBytes = Number(state.lastTransferBytes || 0)
+    const previousAt = Number(state.lastTransferAt || 0)
     if (previousAt && now > previousAt && clampedUploaded > previousBytes) {
       const instantSpeed = ((clampedUploaded - previousBytes) / (now - previousAt)) * 1000
       item.speedBytesPerSecond = item.speedBytesPerSecond
         ? (item.speedBytesPerSecond * 0.7) + (instantSpeed * 0.3)
         : instantSpeed
     }
-    item.lastTransferBytes = clampedUploaded
-    item.lastTransferAt = now
+    state.lastTransferBytes = clampedUploaded
+    state.lastTransferAt = now
+    state.lastPublishedAt = now
     item.displayBytesUploaded = clampedUploaded
     item.progress = item.size ? Math.min(100, Math.round((clampedUploaded / item.size) * 100)) : 100
     updateItemTransferLabels(item)
+  }
+
+  function updateItemTransferProgress(item, uploadedBytes, now = performance.now(), { force = false } = {}) {
+    if (!item) return
+    const state = getProgressState(item)
+    if (force || !state.lastPublishedAt || (now - state.lastPublishedAt) >= UPLOAD_PROGRESS_THROTTLE_MS) {
+      if (state.timer) {
+        clearTimeout(state.timer)
+        state.timer = 0
+      }
+      state.pendingBytes = null
+      commitItemTransferProgress(item, uploadedBytes, now)
+      return
+    }
+    state.pendingBytes = uploadedBytes
+    if (state.timer) return
+    const delay = Math.max(16, UPLOAD_PROGRESS_THROTTLE_MS - (now - state.lastPublishedAt))
+    state.timer = setTimeout(() => {
+      state.timer = 0
+      if (state.pendingBytes === null || !['uploading', 'retrying'].includes(item.status)) {
+        state.pendingBytes = null
+        return
+      }
+      const nextBytes = state.pendingBytes
+      state.pendingBytes = null
+      commitItemTransferProgress(item, nextBytes, performance.now())
+    }, delay)
   }
 
   const canUploadNow = computed(() => Boolean(canUpload.value))
@@ -257,7 +315,20 @@ export function useResumableUploadQueue({
       .filter(item => ['uploading', 'retrying'].includes(item.status))
       .reduce((sum, item) => sum + (Number(item.speedBytesPerSecond) || 0), 0)
     const remainingBytes = Math.max(0, totalBytes - uploadedBytes)
-    return {
+    if (getCurrentScope()) {
+    onScopeDispose(() => {
+      if (uploadRefreshTimer) {
+        clearTimeout(uploadRefreshTimer)
+        uploadRefreshTimer = null
+      }
+      for (const state of progressThrottleState.values()) {
+        if (state.timer) clearTimeout(state.timer)
+      }
+      progressThrottleState.clear()
+    })
+  }
+
+  return {
       label: total ? `${done}/${total} files` : 'No uploads yet',
       size: totalBytes ? formatSizeBytes(totalBytes) : '0 B',
       progress: total ? `${pct}%` : '0%',
@@ -361,7 +432,7 @@ export function useResumableUploadQueue({
 
         try {
           const chunkStartedAt = performance.now()
-          updateItemTransferProgress(item, offset, chunkStartedAt)
+          updateItemTransferProgress(item, offset, chunkStartedAt, { force: true })
           const response = await sendChunkRequest({
             sessionId: item.sessionId,
             itemId: item.itemId,
@@ -378,7 +449,7 @@ export function useResumableUploadQueue({
           item.displayBytesUploaded = item.bytesUploaded
           item.finalPath = response?.item?.final_path || item.finalPath || ''
           item.progress = item.size ? Math.min(100, Math.round((item.bytesUploaded / item.size) * 100)) : 100
-          updateItemTransferProgress(item, item.bytesUploaded)
+          updateItemTransferProgress(item, item.bytesUploaded, performance.now(), { force: true })
           item.chunkSize = nextAdaptiveChunkSize(chunkSize, performance.now() - chunkStartedAt, minChunkSize, maxChunkSize)
           item.retries = 0
           item.status = item.bytesUploaded >= item.size ? 'done' : 'uploading'
@@ -395,7 +466,7 @@ export function useResumableUploadQueue({
           if (expectedOffset !== null) {
             item.bytesUploaded = expectedOffset
             item.displayBytesUploaded = expectedOffset
-            updateItemTransferProgress(item, expectedOffset)
+            updateItemTransferProgress(item, expectedOffset, performance.now(), { force: true })
             continue
           }
 
@@ -423,6 +494,7 @@ export function useResumableUploadQueue({
       updateItemTransferLabels(item)
       scheduleRefresh()
     } finally {
+      clearItemProgressThrottle(item)
       item.controller = null
       uploadInFlight.value = Math.max(0, uploadInFlight.value - 1)
       startUploadWorker()
@@ -679,6 +751,19 @@ export function useResumableUploadQueue({
     if (!canUploadNow.value) return
     const entries = await extractDroppedFiles(event?.dataTransfer)
     await enqueueUploads(entries, getDefaultTargetPath())
+  }
+
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      if (uploadRefreshTimer) {
+        clearTimeout(uploadRefreshTimer)
+        uploadRefreshTimer = null
+      }
+      for (const state of progressThrottleState.values()) {
+        if (state.timer) clearTimeout(state.timer)
+      }
+      progressThrottleState.clear()
+    })
   }
 
   return {

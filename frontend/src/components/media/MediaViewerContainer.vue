@@ -244,8 +244,10 @@ const commentsPanelProps = computed(() => ({
   pendingVoiceNote: comments.pendingVoiceNote?.value ?? null,
   voiceRecorderState: comments.voiceRecorderState?.value ?? 'idle',
   voiceRecorderSupported: comments.voiceRecorderSupported?.value ?? false,
-  voiceRecorderElapsed: comments.voiceRecorderElapsed?.value ?? 0,
-  voiceRecorderLevels: comments.voiceRecorderLevels?.value ?? [],
+  // Passed as refs (like currentTimeRef) so recording ticks do not rebuild
+  // commentsPanelProps and re-render MediaViewerHost on every meter frame.
+  voiceRecorderElapsedRef: comments.voiceRecorderElapsed ?? null,
+  voiceRecorderLevelsRef: comments.voiceRecorderLevels ?? null,
   drawingColors: annotations.drawingColors,
   drawingColor: annotations.drawingColor.value,
   isDrawingMode: annotations.isDrawingMode.value,

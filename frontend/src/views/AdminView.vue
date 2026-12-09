@@ -801,7 +801,8 @@
 <script setup>
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import api, { getApiErrorMessage } from '../lib/api'
+import '../assets/admin.css'
+import api, { getApiErrorMessage, isCanceledRequest } from '../lib/api'
 import {
   VCheckbox,
   VField,
@@ -1064,12 +1065,16 @@ const keyModalNote = computed(() => (
     : 'The key acts as you. It can see and do only what you can. Vueio shows the token once, after you make the key.'
 ))
 
-watch(appIdentity, (identity) => {
-  identityForm.value = {
-    team_name: identity?.team_name || 'Vue',
-    website_url: identity?.website_url || '',
-  }
-}, { immediate: true, deep: true })
+watch(
+  () => [appIdentity.value?.team_name, appIdentity.value?.website_url],
+  ([teamName, websiteUrl]) => {
+    identityForm.value = {
+      team_name: teamName || 'Vue',
+      website_url: websiteUrl || '',
+    }
+  },
+  { immediate: true },
+)
 
 const filteredShares = computed(() => {
   let list = [...shares.value]
@@ -1421,27 +1426,36 @@ function copyShareToClipboard(share) {
   copyText(buildShareUrl(share), 'Share link copied')
 }
 
-async function loadUsers() {
-  const { data } = await api.get('/api/users')
+const unmountController = new AbortController()
+const loadedSections = new Set()
+const inFlightSections = new Map()
+let adminViewMounted = false
+
+async function loadUsers(signal = unmountController.signal) {
+  const { data } = await api.get('/api/users', { signal })
   users.value = data
+  loadedSections.add('users')
 }
 
-async function loadShares() {
-  const { data } = await api.get('/api/admin/shares')
+async function loadShares(signal = unmountController.signal) {
+  const { data } = await api.get('/api/admin/shares', { signal })
   shares.value = data.shares || []
+  loadedSections.add('shares')
 }
 
-async function loadStorageRoots() {
+async function loadStorageRoots(signal = unmountController.signal) {
   storageRootsLoading.value = true
   storageRootsError.value = ''
   try {
-    const { data } = await api.get('/api/storage/roots')
+    const { data } = await api.get('/api/storage/roots', { signal })
     storageRoots.value = Array.isArray(data) ? data : []
+    loadedSections.add('storage')
   } catch (error) {
+    if (isCanceledRequest(error, signal)) return
     storageRoots.value = []
     storageRootsError.value = getApiErrorMessage(error, 'Vueio could not check the connected storage locations.')
   } finally {
-    storageRootsLoading.value = false
+    if (!signal?.aborted) storageRootsLoading.value = false
   }
 }
 
@@ -1458,14 +1472,16 @@ async function resetTranscodes() {
   }
 }
 
-async function loadAgentKeys() {
-  const { data } = await api.get('/api/admin/agent-keys')
+async function loadAgentKeys(signal = unmountController.signal) {
+  const { data } = await api.get('/api/admin/agent-keys', { signal })
   agentKeys.value = data.keys || []
+  loadedSections.add('agent-keys-admin')
 }
 
-async function loadMyAgentKeys() {
-  const { data } = await api.get('/api/me/agent-keys')
+async function loadMyAgentKeys(signal = unmountController.signal) {
+  const { data } = await api.get('/api/me/agent-keys', { signal })
   myAgentKeys.value = data.keys || []
+  loadedSections.add('agent-keys-mine')
 }
 
 async function reloadAgentKeys() {
@@ -1486,12 +1502,13 @@ function normalizeNotificationPrefs(data) {
   }
 }
 
-async function loadNotificationPrefs() {
-  const { data } = await api.get('/api/me/notification-preferences')
+async function loadNotificationPrefs(signal = unmountController.signal) {
+  const { data } = await api.get('/api/me/notification-preferences', { signal })
   notificationPrefs.value = normalizeNotificationPrefs(data)
   if (!isAdmin.value) {
     notificationPrefs.value.default_scope = 'related_to_me'
   }
+  loadedSections.add('notifications')
 }
 
 function setNotificationEventMode(mode) {
@@ -1589,9 +1606,10 @@ function updateIdentityField(field, value) {
   }
 }
 
-async function loadIdentity() {
-  const { data } = await api.get('/api/identity')
+async function loadIdentity(signal = unmountController.signal) {
+  const { data } = await api.get('/api/identity', { signal })
   applyIdentity(data)
+  loadedSections.add('branding')
 }
 
 async function saveIdentity() {
@@ -1644,23 +1662,25 @@ async function removeIdentityLogo() {
   }
 }
 
-async function loadSubscriptions() {
-  const { data } = await api.get('/api/admin/notification-subscriptions')
+async function loadSubscriptions(signal = unmountController.signal) {
+  const { data } = await api.get('/api/admin/notification-subscriptions', { signal })
   subscriptions.value = data.subscriptions || []
+  loadedSections.add('discord-subscriptions')
 }
 
 function normalizeDiscordProvider(data) {
   return { ...defaultDiscordProvider(), ...(data || {}) }
 }
 
-async function loadDiscordProvider() {
-  const { data } = await api.get('/api/admin/notification-providers/discord')
+async function loadDiscordProvider(signal = unmountController.signal) {
+  const { data } = await api.get('/api/admin/notification-providers/discord', { signal })
   discordProvider.value = normalizeDiscordProvider(data)
   discordProviderForm.value = {
     application_id: discordProvider.value.application_id || '',
     public_base_url: discordProvider.value.public_base_url || '',
     bot_token: '',
   }
+  loadedSections.add('discord-provider')
 }
 
 async function saveDiscordProvider() {
@@ -1706,43 +1726,79 @@ async function clearDiscordProviderToken() {
   }
 }
 
-async function loadDeliveries() {
-  const { data } = await api.get('/api/admin/notification-deliveries', { params: { limit: 100 } })
+async function loadDeliveries(signal = unmountController.signal) {
+  const { data } = await api.get('/api/admin/notification-deliveries', { params: { limit: 100 }, signal })
   deliveries.value = data.deliveries || []
   deliveryVisibleLimit.value = 10
+  loadedSections.add('discord-deliveries')
 }
 
-async function loadDownloadEvents() {
+async function loadDownloadEvents(signal = unmountController.signal) {
   downloadEventsLoading.value = true
   downloadEventsError.value = ''
   try {
-    const { data } = await api.get('/api/admin/download-events', { params: { limit: 250 } })
+    const { data } = await api.get('/api/admin/download-events', { params: { limit: 250 }, signal })
     downloadEvents.value = data.events || []
     downloadVisibleLimit.value = 15
+    loadedSections.add('downloads')
   } catch (error) {
+    if (isCanceledRequest(error, signal)) return
     downloadEvents.value = []
     downloadEventsError.value = error.response?.status === 404
       ? 'Download history is not available from this backend yet.'
       : (getApiErrorMessage(error, 'Failed to load download history.'))
   } finally {
-    downloadEventsLoading.value = false
+    if (!signal?.aborted) downloadEventsLoading.value = false
   }
 }
 
-async function refreshAll() {
-  if (settingsRefreshing.value) return
+function runSectionLoad(key, loader) {
+  if (loadedSections.has(key)) return Promise.resolve()
+  const existing = inFlightSections.get(key)
+  if (existing) return existing
+  const request = Promise.resolve()
+    .then(() => loader(unmountController.signal))
+    .finally(() => {
+      if (inFlightSections.get(key) === request) inFlightSections.delete(key)
+    })
+  inFlightSections.set(key, request)
+  return request
+}
+
+async function ensureTabLoaded(tab) {
+  if (!adminViewMounted || unmountController.signal.aborted || showMobileIndex.value) return
+  const tasks = []
+  if (tab === 'notifications') {
+    tasks.push(runSectionLoad('notifications', loadNotificationPrefs))
+  } else if (tab === 'agent-keys') {
+    tasks.push(runSectionLoad('agent-keys-mine', loadMyAgentKeys))
+    if (isAdmin.value) tasks.push(runSectionLoad('agent-keys-admin', loadAgentKeys))
+  } else if (tab === 'members' && canManageMembers.value) {
+    tasks.push(runSectionLoad('users', loadUsers))
+  } else if (tab === 'shares' && isAdmin.value) {
+    tasks.push(runSectionLoad('shares', loadShares))
+  } else if (tab === 'downloads' && isAdmin.value) {
+    tasks.push(runSectionLoad('downloads', loadDownloadEvents))
+  } else if (tab === 'branding' && isAdmin.value) {
+    tasks.push(runSectionLoad('branding', loadIdentity))
+  } else if (tab === 'storage' && isAdmin.value) {
+    tasks.push(runSectionLoad('storage', loadStorageRoots))
+  } else if (tab === 'discord' && isAdmin.value) {
+    tasks.push(
+      runSectionLoad('discord-provider', loadDiscordProvider),
+      runSectionLoad('discord-subscriptions', loadSubscriptions),
+      runSectionLoad('discord-deliveries', loadDeliveries),
+    )
+    if (canManageMembers.value) tasks.push(runSectionLoad('users', loadUsers))
+  }
+  if (!tasks.length) return
   settingsRefreshing.value = true
   try {
-    const tasks = [loadNotificationPrefs(), loadMyAgentKeys()]
-    if (canManageMembers.value) tasks.push(loadUsers())
-    if (isAdmin.value) {
-      tasks.push(loadIdentity(), loadShares(), loadStorageRoots(), loadAgentKeys(), loadDiscordProvider(), loadSubscriptions(), loadDeliveries(), loadDownloadEvents())
-    }
     const results = await Promise.allSettled(tasks)
-    const failedCount = results.filter(result => result.status === 'rejected').length
+    const failedCount = results.filter(result => result.status === 'rejected' && !isCanceledRequest(result.reason, unmountController.signal)).length
     if (failedCount) console.warn(`[vue.io settings load] ${failedCount} request(s) failed`)
   } finally {
-    settingsRefreshing.value = false
+    if (!unmountController.signal.aborted) settingsRefreshing.value = false
   }
 }
 
@@ -2235,19 +2291,25 @@ watch(() => route.query.tab, tab => {
   }
 }, { immediate: true })
 
-watch(activeTab, tab => {
-  if (showMobileIndex.value) return
+watch([activeTab, showMobileIndex, isAdmin, canManageMembers], ([tab, mobileIndex]) => {
+  if (mobileIndex) return
   const query = tab === 'account' && !isCompact.value ? {} : { tab }
   if ((route.query.tab || '') !== (query.tab || '')) {
     router.replace({ path: '/settings', query })
   }
+  void ensureTabLoaded(tab)
 })
 
 onMounted(() => {
+  adminViewMounted = true
   compactQuery.addEventListener('change', syncCompact)
-  refreshAll()
+  void ensureTabLoaded(activeTab.value)
 })
-onBeforeUnmount(() => compactQuery.removeEventListener('change', syncCompact))
+onBeforeUnmount(() => {
+  adminViewMounted = false
+  unmountController.abort()
+  compactQuery.removeEventListener('change', syncCompact)
+})
 </script>
 
 <style scoped>

@@ -76,7 +76,7 @@
                 <span class="project-browser-section-label">{{ browserProjectFolderItems.some((f) => f.is_workspace) ? 'Workspaces' : 'Folders' }}</span>
                 <span class="project-browser-section-count">{{ browserProjectFolderItems.length }}</span>
               </header>
-              <div class="file-grid">
+              <div class="file-grid is-folders-only">
                 <VFileBrowserItem
                   v-for="item in visibleBrowserProjectFolderItems"
                   :key="item.path"
@@ -396,7 +396,7 @@
                 <span class="project-browser-section-label">Folders</span>
                 <span v-if="browserProjectFolderItems.length" class="project-browser-section-count">{{ browserProjectFolderItems.length }}</span>
               </header>
-              <div class="file-grid">
+              <div class="file-grid is-folders-only">
             <!-- Drop zone for moving files to parent folder (only shows when dragging) -->
             <div
               v-if="projectPath && projectDragItem"
@@ -589,6 +589,7 @@
 </template>
 
 <script setup>
+import '../assets/file-browser.css'
 import VFileBrowserItem from '../components/files/VFileBrowserItem.vue'
 import VFileListHeader from '../components/files/VFileListHeader.vue'
 import ProjectFileToolbar from '../components/files/ProjectFileToolbar.vue'

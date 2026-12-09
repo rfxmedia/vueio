@@ -1,7 +1,15 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 const MENU_QUALITY_MIN_HEIGHT = 360
-const PREFERRED_START_QUALITY_HEIGHT = 1080
+const AUTO_QUALITY_VALUE = 'auto'
+const MAX_NATIVE_MANIFEST_CACHE = 100
+const MAX_NETWORK_RECOVERIES = 3
+const MAX_MEDIA_RECOVERIES = 2
+const NETWORK_RECOVERY_DELAYS_MS = [1000, 2500, 5000]
+
+function supportsMediaSource() {
+  return typeof MediaSource !== 'undefined' || typeof ManagedMediaSource !== 'undefined'
+}
 
 export function useViewerStreamEngine(ctx) {
   let hls = null
@@ -9,16 +17,21 @@ export function useViewerStreamEngine(ctx) {
   let streamAttachmentRequestId = 0
   let nativeManifestRequestId = 0
   let nativeQualitySwitchRequestId = 0
+  let recoveryTimer = null
+  let networkRecoveryCount = 0
+  let mediaRecoveryCount = 0
 
   const nativeManifestCache = new Map()
   const availableQualityOptions = ref([])
-  const selectedQuality = ref('')
+  const selectedQuality = ref(AUTO_QUALITY_VALUE)
 
-  const qualityOptions = computed(() => (
-    availableQualityOptions.value
+  const qualityOptions = computed(() => {
+    const rungs = availableQualityOptions.value
       .filter((option) => Number(option?.height || 0) >= MENU_QUALITY_MIN_HEIGHT)
       .sort((a, b) => b.height - a.height)
-  ))
+    if (rungs.length <= 1) return rungs
+    return [{ value: AUTO_QUALITY_VALUE, label: 'Auto' }, ...rungs]
+  })
   const selectedQualityLabel = computed(() => (
     qualityOptions.value.find((option) => option.value === selectedQuality.value)?.label
     || qualityOptions.value[0]?.label
@@ -31,6 +44,13 @@ export function useViewerStreamEngine(ctx) {
     const lowRung = candidates.find((option) => option.height <= 240) || candidates[0]
     return lowRung?.sourceUrl || ''
   })
+  function clearRecoveryTimer() {
+    if (recoveryTimer !== null) {
+      window.clearTimeout(recoveryTimer)
+      recoveryTimer = null
+    }
+  }
+
   function clearVideoElement(video) {
     if (!video) return
     try { video.pause() } catch {}
@@ -66,37 +86,30 @@ export function useViewerStreamEngine(ctx) {
     return [...dedupedByHeight.values()].sort((a, b) => b.height - a.height)
   }
 
-  function getDefaultQualityOption(options = availableQualityOptions.value) {
-    const highestMenuOption = [...options]
-      .filter((option) => Number(option?.height || 0) >= MENU_QUALITY_MIN_HEIGHT)
-      .sort((a, b) => b.height - a.height)[0]
-    const preferredOption = [...options]
-      .filter((option) => (
-        Number(option?.height || 0) >= MENU_QUALITY_MIN_HEIGHT
-        && Number(option?.height || 0) <= PREFERRED_START_QUALITY_HEIGHT
-      ))
-      .sort((a, b) => b.height - a.height)[0]
-    return preferredOption
-      || highestMenuOption
-      || [...options].sort((a, b) => b.height - a.height)[0]
-      || null
-  }
-
   function setAvailableQualityOptions(options = []) {
     availableQualityOptions.value = normalizeQualityOptions(options)
-    if (!getSelectedQualityOption(selectedQuality.value)) {
-      selectedQuality.value = getDefaultQualityOption()?.value || ''
+    const menuRungs = availableQualityOptions.value.filter((option) => Number(option?.height || 0) >= MENU_QUALITY_MIN_HEIGHT)
+    if (menuRungs.length <= 1) {
+      selectedQuality.value = menuRungs[0]?.value || ''
+      return
+    }
+    if (selectedQuality.value !== AUTO_QUALITY_VALUE && !getSelectedQualityOption(selectedQuality.value)) {
+      selectedQuality.value = AUTO_QUALITY_VALUE
     }
   }
 
   function resetQualityState() {
     availableQualityOptions.value = []
-    selectedQuality.value = ''
+    selectedQuality.value = AUTO_QUALITY_VALUE
   }
 
   function cacheNativeManifestOptions(manifestUrl, options = []) {
     if (!manifestUrl || !options.length) return
+    nativeManifestCache.delete(manifestUrl)
     nativeManifestCache.set(manifestUrl, options.map((option) => ({ ...option })))
+    while (nativeManifestCache.size > MAX_NATIVE_MANIFEST_CACHE) {
+      nativeManifestCache.delete(nativeManifestCache.keys().next().value)
+    }
   }
 
   function applyCachedNativeManifestOptions(manifestUrl) {
@@ -155,9 +168,6 @@ export function useViewerStreamEngine(ctx) {
 
       cacheNativeManifestOptions(manifestUrl, options)
       setAvailableQualityOptions(options)
-      if (requestId === nativeManifestRequestId && attachedManifestUrl === manifestUrl && ctx.videoEl.value) {
-        switchNativeQuality(selectedQuality.value)
-      }
     } catch {
       if (requestId !== nativeManifestRequestId) return
       applyCachedNativeManifestOptions(manifestUrl)
@@ -166,6 +176,9 @@ export function useViewerStreamEngine(ctx) {
 
   function destroyEngine({ resetElement = true } = {}) {
     streamAttachmentRequestId += 1
+    clearRecoveryTimer()
+    networkRecoveryCount = 0
+    mediaRecoveryCount = 0
     const video = ctx.videoEl.value
     if (hls) {
       try { hls.destroy() } catch {}
@@ -191,10 +204,14 @@ export function useViewerStreamEngine(ctx) {
     const video = ctx.videoEl.value
     if (!video || !attachedManifestUrl) return
 
-    const targetOption = getSelectedQualityOption(value) || getDefaultQualityOption()
-    const targetUrl = targetOption?.sourceUrl || attachedManifestUrl
-    if (!targetUrl || video.getAttribute('src') === targetUrl) return
-    selectedQuality.value = targetOption?.value || value || ''
+    const useAuto = !value || value === AUTO_QUALITY_VALUE
+    const targetOption = useAuto ? null : getSelectedQualityOption(value)
+    const targetUrl = useAuto ? attachedManifestUrl : (targetOption?.sourceUrl || attachedManifestUrl)
+    if (!targetUrl || video.getAttribute('src') === targetUrl) {
+      selectedQuality.value = useAuto ? AUTO_QUALITY_VALUE : (targetOption?.value || value || '')
+      return
+    }
+    selectedQuality.value = useAuto ? AUTO_QUALITY_VALUE : (targetOption?.value || value || '')
 
     const resumeTime = Number(video.currentTime || 0)
     const shouldResume = !video.paused && !video.ended
@@ -239,21 +256,21 @@ export function useViewerStreamEngine(ctx) {
 
   function switchHlsQuality(value) {
     if (!hls) return
-    const targetOption = getSelectedQualityOption(value) || getDefaultQualityOption()
+    if (!value || value === AUTO_QUALITY_VALUE) {
+      selectedQuality.value = AUTO_QUALITY_VALUE
+      try { hls.startLevel = -1 } catch {}
+      try { hls.currentLevel = -1 } catch {}
+      hls.nextLevel = -1
+      hls.loadLevel = -1
+      return
+    }
+    const targetOption = getSelectedQualityOption(value)
     if (!targetOption || targetOption.index == null) return
     selectedQuality.value = targetOption.value
     try { hls.startLevel = targetOption.index } catch {}
     try { hls.currentLevel = targetOption.index } catch {}
     hls.nextLevel = targetOption.index
     hls.loadLevel = targetOption.index
-  }
-
-  function setInitialHlsQuality(options = availableQualityOptions.value) {
-    if (!hls) return
-    const targetOption = getDefaultQualityOption(options)
-    if (!targetOption || targetOption.index == null) return
-    selectedQuality.value = targetOption.value
-    try { hls.startLevel = targetOption.index } catch {}
   }
 
   function applyQualitySelection(value) {
@@ -268,13 +285,13 @@ export function useViewerStreamEngine(ctx) {
     if (attachedManifestUrl === manifestUrl && video.getAttribute('src')) return
     destroyEngine({ resetElement: true })
     attachedManifestUrl = manifestUrl
-    if (applyCachedNativeManifestOptions(manifestUrl)) {
-      switchNativeQuality(selectedQuality.value)
-      return
-    }
+    selectedQuality.value = AUTO_QUALITY_VALUE
+    // Let Safari play master.m3u8 natively with full ABR instead of forcing a single rung.
     video.src = manifestUrl
     video.load()
-    void loadNativeManifestQualityOptions(manifestUrl)
+    if (!applyCachedNativeManifestOptions(manifestUrl)) {
+      void loadNativeManifestQualityOptions(manifestUrl)
+    }
   }
 
   function attachHlsJs(Hls, video, manifestUrl) {
@@ -282,10 +299,11 @@ export function useViewerStreamEngine(ctx) {
     destroyEngine({ resetElement: true })
     attachedManifestUrl = manifestUrl
 
-    hls = new Hls({
+    const instance = new Hls({
       enableWorker: true,
       lowLatencyMode: false,
       preferManagedMediaSource: false,
+      startLevel: -1,
       // Review sessions are short-look dominant: cap how far ahead we buffer
       // (defaults are 600s/60MB) without touching rendition quality.
       maxBufferLength: 20,
@@ -295,24 +313,54 @@ export function useViewerStreamEngine(ctx) {
       autoStartLoad: false,
       startFragPrefetch: true,
     })
-    hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-      const levelEntries = (data?.levels || hls?.levels || []).map((level, index) => ({
+    hls = instance
+    instance.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+      if (hls !== instance) return
+      const levelEntries = (data?.levels || instance.levels || []).map((level, index) => ({
         width: Number(level?.width || 0),
         height: Number(level?.height || 0),
         index,
         sourceUrl: resolveSourceUrl(Array.isArray(level?.url) ? level.url[0] : level?.url, manifestUrl),
       }))
       setAvailableQualityOptions(levelEntries)
-      setInitialHlsQuality(levelEntries)
-      try { hls?.startLoad(0) } catch {}
+      try { instance.startLoad(0) } catch {}
     })
-    hls.on(Hls.Events.ERROR, (_event, data) => {
-      if (!data?.fatal) return
+    instance.on(Hls.Events.FRAG_LOADED, () => {
+      if (hls !== instance) return
+      networkRecoveryCount = 0
+    })
+    instance.on(Hls.Events.ERROR, (_event, data) => {
+      if (hls !== instance || !data?.fatal) return
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveryCount < MAX_NETWORK_RECOVERIES) {
+        const delay = NETWORK_RECOVERY_DELAYS_MS[Math.min(networkRecoveryCount, NETWORK_RECOVERY_DELAYS_MS.length - 1)]
+        networkRecoveryCount += 1
+        clearRecoveryTimer()
+        recoveryTimer = window.setTimeout(() => {
+          recoveryTimer = null
+          if (hls !== instance) return
+          try { instance.startLoad() } catch {
+            ctx.handleStreamError?.(data)
+            destroyEngine()
+          }
+        }, delay)
+        return
+      }
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryCount < MAX_MEDIA_RECOVERIES) {
+        mediaRecoveryCount += 1
+        try {
+          instance.recoverMediaError()
+          return
+        } catch {
+          // Fall through to terminal teardown.
+        }
+      }
       ctx.handleStreamError?.(data)
       destroyEngine()
     })
-    hls.attachMedia(video)
-    hls.on(Hls.Events.MEDIA_ATTACHED, () => { hls?.loadSource(manifestUrl) })
+    instance.attachMedia(video)
+    instance.on(Hls.Events.MEDIA_ATTACHED, () => {
+      if (hls === instance) instance.loadSource(manifestUrl)
+    })
   }
 
   async function syncStreamAttachment() {
@@ -320,6 +368,16 @@ export function useViewerStreamEngine(ctx) {
     const video = ctx.videoEl.value
     const manifestUrl = ctx.videoManifestUrl.value
     if (!shouldAttachStream() || !video || !manifestUrl) {
+      destroyEngine()
+      return
+    }
+
+    if (!supportsMediaSource()) {
+      if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        attachNativeHls(video, manifestUrl)
+        return
+      }
+      ctx.handleStreamError?.(new Error('HLS playback is not supported in this browser'))
       destroyEngine()
       return
     }
@@ -354,7 +412,9 @@ export function useViewerStreamEngine(ctx) {
   // Fetch the playback engine alongside the viewer UI and stream-status request, not
   // after both finish. Playback still attaches only when the stream is ready.
   watch(() => ctx.isViewingVideo.value, (viewingVideo) => {
-    if (viewingVideo && !ctx.mediaUnavailable?.value) void import('hls.js').catch(() => {})
+    if (viewingVideo && !ctx.mediaUnavailable?.value && supportsMediaSource()) {
+      void import('hls.js').catch(() => {})
+    }
   }, { immediate: true })
 
   watch(

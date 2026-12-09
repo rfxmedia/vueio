@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import get_db
-from app.services.file_access import require_file_browser_read_access
+from app.services.auth import require_auth
+from app.services.file_access import require_user_file_browser_read_access
 from app.services.media import (
     DELIVERY_POSTER_WIDTH,
     IMAGE_EXTENSIONS,
@@ -18,6 +19,7 @@ from app.services.media import (
     VIDEO_EXTENSIONS,
     format_duration_label,
     format_size,
+    get_safe_path,
     get_video_duration_quick,
     probe_cached_video_durations,
 )
@@ -88,6 +90,7 @@ def batch_media_info(payload: BatchMediaInfoRequest, vueio_session: str | None =
         raise HTTPException(status_code=409, detail='Horizons projects must use dedicated /api/horizons routes')
 
     project_user = require_project_auth(project_id, vueio_session) if project_id else None
+    browser_user = None if project_id else require_auth(vueio_session)
 
     resolved_items = []
     videos = []
@@ -100,8 +103,7 @@ def batch_media_info(payload: BatchMediaInfoRequest, vueio_session: str | None =
                     project_user,
                 )
             else:
-                require_file_browser_read_access(vueio_session, path)
-                from app.services.media import get_safe_path
+                require_user_file_browser_read_access(browser_user, path)
                 full_path = get_safe_path(path)
             if not full_path or not full_path.exists() or not full_path.is_file():
                 resolved_items.append({'path': path, 'missing': True})

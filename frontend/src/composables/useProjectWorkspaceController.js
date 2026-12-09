@@ -4,6 +4,7 @@ import api, { getApiErrorMessage } from '../lib/api'
 import { recordRecentlyViewed } from '../lib/recentlyViewed'
 import { notify } from '../utils/toasts'
 import {
+  isWorkspacePayloadFresh,
   readWorkspacePayload,
   requestWorkspacePayload,
   workspaceCacheKey,
@@ -85,6 +86,7 @@ export function useProjectWorkspaceController({
   let projectOpenRequestId = 0
   let projectOpenController = null
   let projectOpenPromise = null
+  let projectOpenIncludesContents = false
 
   const browser = useProjectBrowser({
     currentProject,
@@ -126,7 +128,12 @@ export function useProjectWorkspaceController({
     const scope = getCurrentUser()?.id || 'session'
     const cacheKey = workspaceCacheKey('projects', scope)
     const cached = options.force ? undefined : readWorkspacePayload(cacheKey)
-    if (cached) projects.value = cached
+    if (cached) {
+      projects.value = cached
+      if (!options.awaitFresh && isWorkspacePayloadFresh(cacheKey)) {
+        return cached
+      }
+    }
 
     const request = requestWorkspacePayload(cacheKey, async () => {
       const { data } = await api.get('/api/projects', { signal: options.signal })
@@ -182,24 +189,29 @@ export function useProjectWorkspaceController({
     if (options && typeof options === 'object') {
       return {
         skipRouteUpdate: options.skipRouteUpdate === true,
+        skipContents: options.skipContents === true,
         contentsPath: normalizeProjectFolderPath(options.contentsPath || options.initialPath || ''),
         signal: options.signal || null,
       }
     }
     return {
       skipRouteUpdate: options === true,
+      skipContents: false,
       contentsPath: '',
       signal: null,
     }
   }
 
   function openProject(id, options = false) {
-    if (openingProjectId.value === id && projectOpenPromise) return projectOpenPromise
-    const { skipRouteUpdate, contentsPath, signal } = normalizeOpenProjectOptions(options)
+    const { skipRouteUpdate, skipContents, contentsPath, signal } = normalizeOpenProjectOptions(options)
+    if (openingProjectId.value === id && projectOpenPromise && (skipContents || projectOpenIncludesContents)) {
+      return projectOpenPromise
+    }
     const requestId = ++projectOpenRequestId
     projectOpenController?.abort()
     const controller = new AbortController()
     projectOpenController = controller
+    projectOpenIncludesContents = !skipContents
     const abortFromCaller = () => controller.abort()
     signal?.addEventListener('abort', abortFromCaller, { once: true })
     if (signal?.aborted) controller.abort()
@@ -210,30 +222,45 @@ export function useProjectWorkspaceController({
     projectOpenPromise = (async () => {
       try {
         const cachedProject = !shareMode.value ? readWorkspacePayload(projectCacheKey) : undefined
-        const projectRequest = requestWorkspacePayload(projectCacheKey, async () => {
-          const response = await api.get(`/api/projects/${id}`, { signal: controller.signal })
-          if (!shareMode.value) writeWorkspacePayload(projectCacheKey, response.data)
-          return response.data
-        })
-        const projectPayload = cachedProject || await projectRequest
-        if (cachedProject) {
+        const cachedFresh = Boolean(cachedProject && !shareMode.value && isWorkspacePayloadFresh(projectCacheKey))
+        const projectRequest = cachedFresh
+          ? Promise.resolve(cachedProject)
+          : requestWorkspacePayload(projectCacheKey, async () => {
+              const response = await api.get(`/api/projects/${id}`, { signal: controller.signal })
+              if (!shareMode.value) writeWorkspacePayload(projectCacheKey, response.data)
+              return response.data
+            })
+
+        const projectPromise = cachedProject ? Promise.resolve(cachedProject) : projectRequest
+        if (cachedProject && !cachedFresh) {
           void projectRequest.then((freshProject) => {
             if (requestId === projectOpenRequestId && currentProject.value?.id === id) {
               currentProject.value = freshProject
             }
           }).catch(() => {})
         }
-        const projectSnapshot = await browser.loadProjectContents(id, contentsPath, {
-          commit: false,
-          revalidateCommit: true,
-          signal: controller.signal,
-        })
-        if (requestId !== projectOpenRequestId || !projectSnapshot || controller.signal.aborted) return
 
+        const contentsPromise = skipContents
+          ? Promise.resolve(null)
+          : browser.loadProjectContents(id, contentsPath, {
+              commit: false,
+              revalidateCommit: true,
+              signal: controller.signal,
+            })
+
+        const [projectPayload, projectSnapshot] = await Promise.all([projectPromise, contentsPromise])
+        if (requestId !== projectOpenRequestId || controller.signal.aborted) return
+        if (!skipContents && !projectSnapshot) return
+
+        const switchingProjects = currentProject.value?.id !== id
         currentProject.value = projectPayload
         currentTracker.value = null
         currentPage.value = null
-        browser.applyProjectContentsSnapshot(projectSnapshot)
+        if (!skipContents && projectSnapshot) {
+          browser.applyProjectContentsSnapshot(projectSnapshot)
+        } else if (switchingProjects) {
+          browser.resetLoadedProjectContents()
+        }
         closeProjectSettings()
         closeTrackerSettings()
         closeDashboardSettings()
@@ -260,6 +287,7 @@ export function useProjectWorkspaceController({
           if (openingProjectId.value === id) openingProjectId.value = null
           if (projectOpenController === controller) projectOpenController = null
           projectOpenPromise = null
+          projectOpenIncludesContents = false
         }
       }
     })()

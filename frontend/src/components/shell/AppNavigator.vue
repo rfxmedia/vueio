@@ -189,7 +189,11 @@ const resizing = ref(false)
 const resizeMaximum = ref(availableResizeMaximum())
 let resizeStartX = 0
 let resizeStartWidth = NAVIGATOR_DEFAULT_WIDTH
+let dragResizeMaximum = NAVIGATOR_MAX_WIDTH
 let pendingResizeWidth = null
+let pendingResizeClientX = null
+let lastAppliedLiveWidth = null
+let resizeRafId = 0
 
 const navigatorStyle = computed(() => (
   props.variant === 'rail'
@@ -252,25 +256,47 @@ function availableResizeMaximum() {
   )
 }
 
-function boundedWidth(value) {
-  resizeMaximum.value = availableResizeMaximum()
-  return Math.min(resizeMaximum.value, clampNavigatorWidth(value))
+function boundedWidth(value, maxOverride = null) {
+  const maxWidth = maxOverride ?? availableResizeMaximum()
+  if (resizeMaximum.value !== maxWidth) resizeMaximum.value = maxWidth
+  return Math.min(maxWidth, clampNavigatorWidth(value))
 }
 
-function applyLiveWidth(value) {
-  const width = boundedWidth(value)
+function applyLiveWidth(value, maxOverride = null) {
+  const width = boundedWidth(value, maxOverride)
   pendingResizeWidth = width
-  navigatorElement.value?.style.setProperty('--v-navigator-width', `${width}px`)
-  resizeHandle.value?.setAttribute('aria-valuenow', String(width))
+  if (width !== lastAppliedLiveWidth) {
+    lastAppliedLiveWidth = width
+    navigatorElement.value?.style.setProperty('--v-navigator-width', `${width}px`)
+    resizeHandle.value?.setAttribute('aria-valuenow', String(width))
+  }
   return width
+}
+
+function cancelResizeFrame() {
+  if (!resizeRafId) return
+  window.cancelAnimationFrame(resizeRafId)
+  resizeRafId = 0
+}
+
+function flushLiveResize() {
+  resizeRafId = 0
+  if (!resizing.value || pendingResizeClientX === null) return
+  const clientX = pendingResizeClientX
+  pendingResizeClientX = null
+  applyLiveWidth(resizeStartWidth + clientX - resizeStartX, dragResizeMaximum)
 }
 
 function startResize(event) {
   if (event.button !== 0) return
   event.preventDefault()
+  cancelResizeFrame()
   resizeStartX = event.clientX
   resizeStartWidth = navigatorElement.value?.getBoundingClientRect().width || navigatorWidth.value
-  pendingResizeWidth = boundedWidth(resizeStartWidth)
+  dragResizeMaximum = availableResizeMaximum()
+  lastAppliedLiveWidth = null
+  pendingResizeClientX = null
+  pendingResizeWidth = boundedWidth(resizeStartWidth, dragResizeMaximum)
   resizing.value = true
   document.body.classList.add('is-resizing-navigator')
   try { event.currentTarget?.setPointerCapture?.(event.pointerId) } catch { /* Pointer capture is best effort. */ }
@@ -278,21 +304,29 @@ function startResize(event) {
 
 function moveResize(event) {
   if (!resizing.value) return
-  applyLiveWidth(resizeStartWidth + event.clientX - resizeStartX)
+  pendingResizeClientX = event.clientX
+  if (!resizeRafId) {
+    resizeRafId = window.requestAnimationFrame(flushLiveResize)
+  }
 }
 
 function finishResize(event) {
   if (!resizing.value) return
+  cancelResizeFrame()
+  flushLiveResize()
   try { event?.currentTarget?.releasePointerCapture?.(event.pointerId) } catch { /* Capture may already be gone. */ }
   resizing.value = false
   document.body.classList.remove('is-resizing-navigator')
   if (pendingResizeWidth !== null) setNavigatorWidth(pendingResizeWidth)
   pendingResizeWidth = null
+  pendingResizeClientX = null
+  lastAppliedLiveWidth = null
 }
 
 function resetWidth() {
   finishResize()
   resetNavigatorWidth()
+  lastAppliedLiveWidth = NAVIGATOR_DEFAULT_WIDTH
   navigatorElement.value?.style.setProperty('--v-navigator-width', `${NAVIGATOR_DEFAULT_WIDTH}px`)
 }
 
@@ -304,11 +338,13 @@ function handleResizeKeydown(event) {
   else if (event.key === 'End') nextWidth = availableResizeMaximum()
   if (nextWidth === null) return
   event.preventDefault()
+  lastAppliedLiveWidth = null
   setNavigatorWidth(applyLiveWidth(nextWidth))
   pendingResizeWidth = null
 }
 
 onBeforeUnmount(() => {
+  cancelResizeFrame()
   if (resizing.value) finishResize()
   document.body.classList.remove('is-resizing-navigator')
 })

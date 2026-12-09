@@ -1,8 +1,8 @@
 import { computed, getCurrentScope, onScopeDispose, ref, watch } from 'vue'
-import api from '../lib/api'
+import api, { isCanceledRequest } from '../lib/api'
 import { useDocumentVisible } from './useDocumentVisible'
 
-const ACTIVITY_POLL_MS = 15_000
+const ACTIVITY_POLL_DELAYS_MS = [15_000, 30_000, 60_000]
 const ACTIVITY_LIMIT = 25
 const INITIAL_ACTIVITY_DAYS = 2
 const LOAD_MORE_ACTIVITY_DAYS = 1
@@ -18,6 +18,7 @@ export function useGlobalTrackerActivity({ currentUser, shareMode }) {
   const readStatus = ref('unread')
   const loadedCalendarDays = ref(INITIAL_ACTIVITY_DAYS)
   let pollTimer = null
+  let pollErrorCount = 0
   let activeRequest = null
 
   const activityUserId = computed(() => !shareMode.value ? currentUser.value?.id : null)
@@ -29,7 +30,13 @@ export function useGlobalTrackerActivity({ currentUser, shareMode }) {
     loading.value = false
   }
 
-  async function loadActivity({ append = false, before = null, silent = false, calendarDays = loadedCalendarDays.value } = {}) {
+  async function loadActivity({
+    append = false,
+    before = null,
+    silent = false,
+    calendarDays = loadedCalendarDays.value,
+    lightweight = false,
+  } = {}) {
     if (!activityUserId.value || activeRequest) return false
 
     const controller = new AbortController()
@@ -37,7 +44,7 @@ export function useGlobalTrackerActivity({ currentUser, shareMode }) {
     loading.value = !silent
     try {
       const params = {
-        limit: ACTIVITY_LIMIT,
+        limit: lightweight ? 1 : ACTIVITY_LIMIT,
         calendar_days: Math.max(1, calendarDays),
         read_status: readStatus.value,
       }
@@ -45,19 +52,39 @@ export function useGlobalTrackerActivity({ currentUser, shareMode }) {
         params.before_created_at = before.createdAt
         params.before_id = before.id
       }
-      const { data } = await api.get('/api/notifications/feed', { params, signal: controller.signal })
+      const { data } = await api.get('/api/notifications/feed', {
+        params,
+        signal: controller.signal,
+        ...(silent ? { skipConnectionRecovery: true } : {}),
+      })
       if (controller.signal.aborted) return false
+
+      const nextUnread = Number(data?.unread_count || 0)
       const nextItems = Array.isArray(data?.items) ? data.items : []
-      items.value = append ? [...items.value, ...nextItems] : nextItems
-      unreadCount.value = Number(data?.unread_count || 0)
+      unreadCount.value = nextUnread
       loadError.value = false
-      nextCursor.value = data?.next_before_created_at && data?.next_before_id
-        ? { createdAt: data.next_before_created_at, id: data.next_before_id }
-        : null
+      pollErrorCount = 0
+
+      if (!lightweight) {
+        const nextNextCursor = data?.next_before_created_at && data?.next_before_id
+          ? { createdAt: data.next_before_created_at, id: data.next_before_id }
+          : null
+        const unchanged = !append
+          && items.value.length === nextItems.length
+          && items.value[0]?.id === nextItems[0]?.id
+          && nextCursor.value?.id === nextNextCursor?.id
+          && nextCursor.value?.createdAt === nextNextCursor?.createdAt
+        if (!unchanged) {
+          items.value = append ? [...items.value, ...nextItems] : nextItems
+          nextCursor.value = nextNextCursor
+        }
+      }
       return true
     } catch (error) {
-      if (controller.signal.aborted) return false
-      if (!silent) {
+      if (isCanceledRequest(error, controller.signal)) return false
+      if (silent) {
+        pollErrorCount = Math.min(pollErrorCount + 1, ACTIVITY_POLL_DELAYS_MS.length - 1)
+      } else {
         console.error('Failed to load global tracker activity')
       }
       if (!append && !silent) {
@@ -74,8 +101,8 @@ export function useGlobalTrackerActivity({ currentUser, shareMode }) {
     }
   }
 
-  async function refreshActivity({ silent = false } = {}) {
-    await loadActivity({ silent, calendarDays: loadedCalendarDays.value })
+  async function refreshActivity({ silent = false, lightweight = false } = {}) {
+    return loadActivity({ silent, lightweight, calendarDays: loadedCalendarDays.value })
   }
 
   async function loadMoreActivity() {
@@ -124,7 +151,9 @@ export function useGlobalTrackerActivity({ currentUser, shareMode }) {
   function toggleActivityTray() {
     open.value = !open.value
     if (open.value) {
-      refreshActivity({ silent: true })
+      pollErrorCount = 0
+      cancelActivityLoad()
+      void refreshActivity({ silent: items.value.length > 0, lightweight: false })
     }
   }
 
@@ -133,25 +162,29 @@ export function useGlobalTrackerActivity({ currentUser, shareMode }) {
   }
 
   function stopPolling() {
-    if (pollTimer) {
-      window.clearInterval(pollTimer)
+    if (pollTimer !== null) {
+      window.clearTimeout(pollTimer)
       pollTimer = null
     }
   }
 
-  function startPolling() {
+  function scheduleNextPoll() {
     stopPolling()
     if (!activityUserId.value || !documentVisible.value || typeof window === 'undefined') return
-    pollTimer = window.setInterval(() => {
-      if (!documentVisible.value) return
-      refreshActivity({ silent: true })
-    }, ACTIVITY_POLL_MS)
+    const delay = ACTIVITY_POLL_DELAYS_MS[Math.min(pollErrorCount, ACTIVITY_POLL_DELAYS_MS.length - 1)]
+    pollTimer = window.setTimeout(async () => {
+      pollTimer = null
+      if (!activityUserId.value || !documentVisible.value) return
+      await refreshActivity({ silent: true, lightweight: !open.value })
+      scheduleNextPoll()
+    }, delay)
   }
 
   watch([activityUserId, documentVisible], ([userId, visible], previous = []) => {
     const [previousUserId, wasVisible] = previous
     if (userId !== previousUserId || !userId) {
       cancelActivityLoad()
+      pollErrorCount = 0
       items.value = []
       nextCursor.value = null
       unreadCount.value = 0
@@ -169,9 +202,13 @@ export function useGlobalTrackerActivity({ currentUser, shareMode }) {
     const isInitialLoad = userId !== previousUserId
     const resumed = wasVisible === false
     if (isInitialLoad || resumed) {
-      refreshActivity({ silent: !isInitialLoad })
+      pollErrorCount = 0
+      void refreshActivity({ silent: true, lightweight: !open.value }).finally(() => {
+        scheduleNextPoll()
+      })
+      return
     }
-    startPolling()
+    scheduleNextPoll()
   }, { immediate: true })
 
   if (getCurrentScope()) onScopeDispose(() => {

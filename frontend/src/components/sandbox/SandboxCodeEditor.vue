@@ -1,5 +1,5 @@
 <template>
-  <div class="sce" :class="{ 'is-plain': plain }">
+  <div class="sce" :class="{ 'is-plain': plain || highlightPending }">
     <pre ref="gutterRef" class="sce-gutter" aria-hidden="true">{{ lineNumbers }}</pre>
     <div class="sce-body">
       <pre ref="highlightRef" class="sce-highlight" aria-hidden="true"><code v-html="highlighted"></code></pre>
@@ -34,15 +34,21 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'save'])
 
 const INDENT = '  '
+const EDITOR_HIGHLIGHT_MAX_CHARS = Math.min(HIGHLIGHT_MAX_CHARS, 60_000)
+const HIGHLIGHT_DEBOUNCE_THRESHOLD = 12_000
+const HIGHLIGHT_DEBOUNCE_MS = 60
 const inputRef = ref(null)
 const highlightRef = ref(null)
 const gutterRef = ref(null)
 const highlighted = ref('')
+const highlightPending = ref(false)
 // After Escape, Tab moves focus out of the editor instead of indenting.
 let tabLeavesEditor = false
 let frame = 0
+let debounceTimer = 0
+let initialized = false
 
-const plain = computed(() => props.modelValue.length > HIGHLIGHT_MAX_CHARS)
+const plain = computed(() => props.modelValue.length > EDITOR_HIGHLIGHT_MAX_CHARS)
 // Counting is cheap; the numbers are rebuilt only when the count changes.
 const lineCount = computed(() => {
   const text = props.modelValue
@@ -52,18 +58,51 @@ const lineCount = computed(() => {
 })
 const lineNumbers = computed(() => Array.from({ length: lineCount.value }, (_value, index) => index + 1).join('\n'))
 
-// Color the code on the next frame, at most once per frame. The trailing
-// newline keeps the last line of the copy as tall as the text area's.
-function scheduleHighlight() {
+function runHighlightFrame() {
   if (frame) return
   frame = requestAnimationFrame(() => {
     frame = 0
     // A large page shows the text area's own text; the colored copy stays empty.
     highlighted.value = plain.value ? '' : `${highlightHtml(props.modelValue)}\n`
+    highlightPending.value = false
   })
 }
+
+// Color small files on the next frame; debounce larger files while typing so
+// keystrokes stay immediate without blocking the main thread.
+function scheduleHighlight() {
+  clearTimeout(debounceTimer)
+  debounceTimer = 0
+  if (plain.value) {
+    if (frame) {
+      cancelAnimationFrame(frame)
+      frame = 0
+    }
+    highlighted.value = ''
+    highlightPending.value = false
+    initialized = true
+    return
+  }
+  const shouldDebounce = initialized && props.modelValue.length > HIGHLIGHT_DEBOUNCE_THRESHOLD
+  initialized = true
+  if (!shouldDebounce) {
+    highlightPending.value = false
+    runHighlightFrame()
+    return
+  }
+  highlightPending.value = true
+  debounceTimer = setTimeout(() => {
+    debounceTimer = 0
+    runHighlightFrame()
+  }, HIGHLIGHT_DEBOUNCE_MS)
+}
 watch(() => props.modelValue, scheduleHighlight, { immediate: true })
-onBeforeUnmount(() => cancelAnimationFrame(frame))
+onBeforeUnmount(() => {
+  clearTimeout(debounceTimer)
+  debounceTimer = 0
+  cancelAnimationFrame(frame)
+  frame = 0
+})
 
 function syncScroll() {
   const input = inputRef.value

@@ -5,15 +5,16 @@
 
     <AppShell>
       <template #nav-center>
-        <TrackerViewerStepper />
+        <TrackerViewerStepper v-if="currentMedia" />
       </template>
 
       <template #nav-left-trailing>
-        <TrackerViewerControls />
+        <TrackerViewerControls v-if="currentMedia" />
       </template>
 
       <template #search>
         <GlobalSearch
+          v-if="currentUser && !shareMode"
           ref="globalSearchRef"
         />
       </template>
@@ -63,7 +64,7 @@
 
     <SetupWizardModal v-if="setupRequired" />
 
-    <ShareAuthModalCluster />
+    <ShareAuthModalCluster v-if="shareAuthModalClusterLoaded" />
 
     <ProjectModalHost />
 
@@ -92,19 +93,15 @@
 <script setup>
 import { ref, shallowRef, reactive, computed, defineAsyncComponent, watch, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { getApiErrorMessage } from './lib/api'
+import { getApiErrorMessage, isCanceledRequest } from './lib/api'
 import { useConnectionRecovery } from './lib/connectionRecovery'
 import AppIcons from './components/AppIcons.vue'
 import AppShell from './components/shell/AppShell.vue'
 import VToastViewport from './components/primitives/VToastViewport.vue'
 
-import GlobalSearch from './components/shell/GlobalSearch.vue'
-import ShareAuthModalCluster from './components/modals/ShareAuthModalCluster.vue'
 import { useProjectWorkspaceController } from './composables/useProjectWorkspaceController'
 import { useMediaViewerController } from './composables/useMediaViewerController'
 import { useBrowserSession } from './composables/useBrowserSession'
-import TrackerViewerControls from './components/tracker/TrackerViewerControls.vue'
-import TrackerViewerStepper from './components/tracker/TrackerViewerStepper.vue'
 import ProjectModalHost from './components/modals/ProjectModalHost.vue'
 
 import { useAppRouting } from './composables/useAppRouting'
@@ -134,12 +131,16 @@ import { createUpdateStatusStore, provideUpdateStatusStore } from './ownership/u
 
 const AdminView = defineAsyncComponent(() => import('./views/AdminView.vue'))
 const FileBrowserView = defineAsyncComponent(() => import('./views/FileBrowserView.vue'))
+const GlobalSearch = defineAsyncComponent(() => import('./components/shell/GlobalSearch.vue'))
 const HomeView = defineAsyncComponent(() => import('./views/HomeView.vue'))
 const MediaViewerContainer = defineAsyncComponent(() => import('./components/media/MediaViewerContainer.vue'))
 const ProjectDetailView = defineAsyncComponent(() => import('./views/ProjectDetailView.vue'))
 const ProjectListView = defineAsyncComponent(() => import('./views/ProjectListView.vue'))
 const SetupWizardModal = defineAsyncComponent(() => import('./components/modals/SetupWizardModal.vue'))
+const ShareAuthModalCluster = defineAsyncComponent(() => import('./components/modals/ShareAuthModalCluster.vue'))
 const TrackerSurface = defineAsyncComponent(() => import('./components/tracker/TrackerSurface.vue'))
+const TrackerViewerControls = defineAsyncComponent(() => import('./components/tracker/TrackerViewerControls.vue'))
+const TrackerViewerStepper = defineAsyncComponent(() => import('./components/tracker/TrackerViewerStepper.vue'))
 
 // ══════════════════════════════════════════════════════════════════════════════
 // ROUTER
@@ -157,10 +158,6 @@ const route = useRoute()
 const activeModule = ref('') // 'home', 'files', 'projects', or 'settings'
 const filesModuleVisited = ref(false)
 const loading = ref(true)
-
-function isRequestCanceled(error) {
-  return error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED'
-}
 
 const appIdentityStore = provideAppIdentityStore(createAppIdentityStore())
 const { identity: appIdentity, update: updateAppIdentity, load: loadAppIdentity } = appIdentityStore
@@ -282,9 +279,14 @@ const viewerController = useMediaViewerController({
   triggerBlobDownload: (...args) => triggerBlobDownload(...args),
   getFallbackFrameSourceName: () => trackerStore?.currentTrackerViewerShot?.value?.shot_id || '',
   onError: handleError,
+  onCommentCountsLoaded: (counts) => {
+    trackerStore?.applyTrackerCommentCounts?.(counts)
+  },
   onTrackerActivityChanged: async ({ target, count } = {}) => {
     trackerStore?.setTrackerCommentCount(target, count)
-    if (currentTrackerRef.value) await trackerStore?.loadTrackerActivity(currentTrackerRef.value)
+    if (currentTrackerRef.value) {
+      await trackerStore?.refreshTrackerDetailsIfOpen?.(currentTrackerRef.value, { stats: false, activity: true })
+    }
   },
   onThumbnailUpdated: refreshProjectMediaThumbnailCaches,
   onMediaChanged: () => {
@@ -426,7 +428,7 @@ const projectWorkspaceController = useProjectWorkspaceController({
   shareAccessTokenScope,
   fileBrowserViewState,
   browserSession,
-  isRequestCanceledError: isRequestCanceled,
+  isRequestCanceledError: isCanceledRequest,
   openImage,
   openPdf,
   openVideo,
@@ -557,7 +559,7 @@ fileBrowserStore = provideFileBrowserStore(createFileBrowserStore({
   route,
   browserSession,
   fileBrowserViewState,
-  isRequestCanceled,
+  isRequestCanceled: isCanceledRequest,
   shell: { showMainContent, activeModule, loading },
   session: sessionAuthStore,
   share: shareAccessContext,
@@ -681,6 +683,18 @@ const {
   canShareProjectItem,
 } = shareManagementStore
 
+const shareAuthModalNeeded = computed(() => Boolean(
+  shareManagementStore.showShareCreate.value
+  || shareManagementStore.shareModal.value
+  || sessionAuthStore.showLogin.value
+  || sharePasswordRequired.value
+  || sessionAuthStore.showChangePassword.value,
+))
+const shareAuthModalClusterLoaded = ref(false)
+watch(shareAuthModalNeeded, (needed) => {
+  if (needed) shareAuthModalClusterLoaded.value = true
+}, { immediate: true })
+
 appChromeStore = provideAppChromeStore(createAppChromeStore({
   route,
   router,
@@ -775,6 +789,9 @@ const {
   loadProjectTeamOptions,
 } = projectSettingsStore
 
+trackerControllerContext.list.showTrackerBriefPreview = showTrackerBriefPreview
+trackerControllerContext.list.refreshTrackerDetailsIfOpen = (...args) => trackerStore?.refreshTrackerDetailsIfOpen?.(...args)
+
 trackerControllerContext.workspace = {
   currentProject,
   currentTracker,
@@ -786,6 +803,7 @@ trackerControllerContext.workspace = {
   pendingShareId,
   sharedItemType,
   canViewTrackerDetails,
+  showTrackerBriefPreview,
   canEditDescription,
   canEditShotName,
   canDeleteShots,
@@ -1046,4 +1064,3 @@ provideViewerStore(createViewerStore({
 </script>
 
 <style src="./assets/app.css"></style>
-<style src="./assets/file-browser.css"></style>

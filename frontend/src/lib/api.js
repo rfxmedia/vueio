@@ -24,4 +24,15 @@ export function resolveAccessEndpoint({ shareId = null, shared, authenticated })
   return endpoint
 }
 
-export default axios.create()
+export function isCanceledRequest(error, signal = null) {
+  return Boolean(
+    signal?.aborted
+    || error?.name === 'CanceledError'
+    || error?.code === 'ERR_CANCELED'
+    || error?.name === 'AbortError',
+  )
+}
+
+export default axios.create({
+  timeout: 20000,
+})

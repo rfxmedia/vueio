@@ -26,10 +26,27 @@ const LOAD_DELAY_MS = 120
 // The first request starts generation; retry while the pointer stays.
 const RETRY_DELAYS_MS = [1500, 2500, 4000]
 const UNAVAILABLE_MS = 60 * 1000
+const MAX_SCRUB_CACHE_ENTRIES = 500
 
 // Shared by every card, so a sheet loads once per page.
 const readySources = new Set()
 const unavailableUntil = new Map()
+
+function markReadySource(src) {
+  readySources.delete(src)
+  readySources.add(src)
+  while (readySources.size > MAX_SCRUB_CACHE_ENTRIES) {
+    readySources.delete(readySources.values().next().value)
+  }
+}
+
+function markUnavailableSource(src, expiresAt) {
+  unavailableUntil.delete(src)
+  unavailableUntil.set(src, expiresAt)
+  while (unavailableUntil.size > MAX_SCRUB_CACHE_ENTRIES) {
+    unavailableUntil.delete(unavailableUntil.keys().next().value)
+  }
+}
 
 const props = defineProps({
   src: { type: String, default: '' },
@@ -67,10 +84,12 @@ function load() {
     loaded.value = true
     return
   }
-  if ((unavailableUntil.get(src) || 0) > Date.now()) return
+  const blockedUntil = unavailableUntil.get(src) || 0
+  if (blockedUntil > Date.now()) return
+  if (blockedUntil) unavailableUntil.delete(src)
   const image = new Image()
   image.onload = () => {
-    readySources.add(src)
+    markReadySource(src)
     if (props.src === src) loaded.value = true
   }
   // A 202 while the sheet is being made also lands here.
@@ -80,7 +99,7 @@ function load() {
       retryTimer = window.setTimeout(load, RETRY_DELAYS_MS[attempt])
       attempt += 1
     } else {
-      unavailableUntil.set(src, Date.now() + UNAVAILABLE_MS)
+      markUnavailableSource(src, Date.now() + UNAVAILABLE_MS)
     }
   }
   image.src = src

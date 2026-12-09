@@ -93,10 +93,13 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import api, { getApiErrorMessage } from '../../lib/api'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import api, { getApiErrorMessage, isCanceledRequest } from '../../lib/api'
+import { useDocumentVisible } from '../../composables/useDocumentVisible'
 import VField from '../primitives/VField.vue'
 import VSwitch from '../primitives/VSwitch.vue'
+
+const ERROR_RETRY_DELAYS_MS = [5000, 10000, 20000, 30000]
 
 const status = ref(null)
 const mode = ref('cpu')
@@ -122,10 +125,13 @@ const tasks = [
   { kind: 'comparison', label: 'Comparisons' },
   { kind: 'comparison_export', label: 'Comparison exports' },
 ]
+const documentVisible = useDocumentVisible()
 let timer
 let disposed = false
 let requestGeneration = 0
 let requestedCheck = false
+let loadController = null
+let loadErrorCount = 0
 
 function deviceState(item) {
   if (!item.encoding) return 'Setup needed'
@@ -134,11 +140,16 @@ function deviceState(item) {
 
 function scheduleRefresh() {
   clearTimeout(timer)
+  if (disposed || !documentVisible.value) return
+  const baseDelay = status.value?.checking ? 1000 : 5000
+  const delay = loadErrorCount > 0
+    ? ERROR_RETRY_DELAYS_MS[Math.min(loadErrorCount - 1, ERROR_RETRY_DELAYS_MS.length - 1)]
+    : baseDelay
   timer = setTimeout(() => {
-    if (disposed) return
-    if (checking.value || saving.value || cleanupSaving.value || document.hidden) scheduleRefresh()
-    else void load()
-  }, status.value?.checking ? 1000 : 5000)
+    if (disposed || !documentVisible.value) return
+    if (checking.value || saving.value || cleanupSaving.value) scheduleRefresh()
+    else void load({ silent: true })
+  }, delay)
 }
 
 function accept(data, reset = false) {
@@ -148,19 +159,34 @@ function accept(data, reset = false) {
   if (!device.value && workingDevices.value.length) device.value = workingDevices.value[0].id
 }
 
-async function load() {
+async function load({ silent = false } = {}) {
   const generation = requestGeneration
+  loadController?.abort()
+  const controller = new AbortController()
+  loadController = controller
   try {
-    const { data } = await api.get('/api/admin/media-processing')
-    if (!disposed && generation === requestGeneration) {
+    const { data } = await api.get('/api/admin/media-processing', {
+      signal: controller.signal,
+      ...(silent ? { skipConnectionRecovery: true } : {}),
+    })
+    if (!disposed && !controller.signal.aborted && generation === requestGeneration) {
+      loadErrorCount = 0
+      error.value = ''
       accept(data, !status.value || !changed.value)
       if (!requestedCheck && !data.checked_at && !data.checking && !data.check_error) void checkHardware()
     }
   } catch (cause) {
-    if (!disposed) error.value = getApiErrorMessage(cause, 'Processing settings could not be loaded.')
+    if (disposed || isCanceledRequest(cause, controller.signal)) return
+    loadErrorCount += 1
+    if (!status.value || !silent) {
+      error.value = getApiErrorMessage(cause, 'Processing settings could not be loaded.')
+    }
   } finally {
-    loading.value = false
-    if (!disposed) scheduleRefresh()
+    if (loadController === controller) loadController = null
+    if (!disposed) {
+      loading.value = false
+      scheduleRefresh()
+    }
   }
 }
 
@@ -206,8 +232,20 @@ async function saveCleanup(enabled) {
   }
 }
 
-onMounted(load)
-onBeforeUnmount(() => { disposed = true; clearTimeout(timer) })
+watch(documentVisible, (visible) => {
+  if (disposed) return
+  if (!visible) {
+    clearTimeout(timer)
+    loadController?.abort()
+    return
+  }
+  loadErrorCount = 0
+  if (!checking.value && !saving.value && !cleanupSaving.value) void load({ silent: true })
+  else scheduleRefresh()
+})
+
+onMounted(() => void load())
+onBeforeUnmount(() => { disposed = true; clearTimeout(timer); loadController?.abort() })
 </script>
 
 <style scoped>

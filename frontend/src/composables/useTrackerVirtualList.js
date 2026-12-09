@@ -112,6 +112,8 @@ export function useTrackerVirtualList({
   const observedElements = new Map() // HTMLElement -> { kind: 'card' | 'heading', key, hasExtras, isFirstHeading }
   const elementByCardKey = new Map()
   const elementByHeadingKey = new Map()
+  const cardRefBinders = new Map() // key -> { fn, hasExtras }
+  const headingRefBinders = new Map() // groupKey -> { fn, groupIndex }
 
   let scroller = null
   let scrollRafId = 0
@@ -523,8 +525,7 @@ export function useTrackerVirtualList({
     return itemResizeObserver
   }
 
-  function bindCardElement(item, elementOrComponent) {
-    const key = getItemKey(item)
+  function bindCardByKey(key, hasExtras, elementOrComponent) {
     const el = elementOrComponent?.$el || elementOrComponent
     const prevEl = elementByCardKey.get(key)
     const isOffscreenPinned = Boolean(el instanceof HTMLElement && el.classList.contains('is-virtual-pinned-offscreen'))
@@ -538,7 +539,18 @@ export function useTrackerVirtualList({
       return
     }
 
-    if (prevEl && prevEl !== el) {
+    if (prevEl === el) {
+      const meta = observedElements.get(el)
+      if (meta) {
+        meta.hasExtras = hasExtras
+      } else {
+        observedElements.set(el, { kind: 'card', key, hasExtras })
+        ensureItemResizeObserver()?.observe(el)
+      }
+      return
+    }
+
+    if (prevEl) {
       itemResizeObserver?.unobserve(prevEl)
       observedElements.delete(prevEl)
       elementByCardKey.delete(key)
@@ -548,26 +560,92 @@ export function useTrackerVirtualList({
     observedElements.set(el, {
       kind: 'card',
       key,
-      hasExtras: Boolean(hasShotExtras?.(item.shot)),
+      hasExtras,
     })
     ensureItemResizeObserver()?.observe(el)
   }
 
+  function bindCardElement(item, elementOrComponent) {
+    bindCardByKey(getItemKey(item), Boolean(hasShotExtras?.(item.shot)), elementOrComponent)
+  }
+
+  function getCardRefBinder(item) {
+    const key = getItemKey(item)
+    const hasExtras = Boolean(hasShotExtras?.(item.shot))
+    let entry = cardRefBinders.get(key)
+    if (entry) {
+      entry.hasExtras = hasExtras
+      const el = elementByCardKey.get(key)
+      const meta = el ? observedElements.get(el) : null
+      if (meta) meta.hasExtras = hasExtras
+      return entry.fn
+    }
+    entry = {
+      hasExtras,
+      fn: (el) => {
+        bindCardByKey(key, entry.hasExtras, el)
+        if (!el) cardRefBinders.delete(key)
+      },
+    }
+    cardRefBinders.set(key, entry)
+    return entry.fn
+  }
+
   function bindHeadingElement(groupKey, groupIndex, el) {
     const prevEl = elementByHeadingKey.get(groupKey)
-    if (prevEl && prevEl !== el) {
+    if (!el || !(el instanceof HTMLElement)) {
+      if (prevEl) {
+        itemResizeObserver?.unobserve(prevEl)
+        observedElements.delete(prevEl)
+        elementByHeadingKey.delete(groupKey)
+      }
+      return
+    }
+
+    const isFirstHeading = groupIndex === 0
+    if (prevEl === el) {
+      const meta = observedElements.get(el)
+      if (meta) {
+        meta.isFirstHeading = isFirstHeading
+      } else {
+        observedElements.set(el, { kind: 'heading', key: groupKey, isFirstHeading })
+        ensureItemResizeObserver()?.observe(el)
+      }
+      return
+    }
+
+    if (prevEl) {
       itemResizeObserver?.unobserve(prevEl)
       observedElements.delete(prevEl)
       elementByHeadingKey.delete(groupKey)
     }
-    if (!el || !(el instanceof HTMLElement)) return
     elementByHeadingKey.set(groupKey, el)
     observedElements.set(el, {
       kind: 'heading',
       key: groupKey,
-      isFirstHeading: groupIndex === 0,
+      isFirstHeading,
     })
     ensureItemResizeObserver()?.observe(el)
+  }
+
+  function getHeadingRefBinder(groupKey, groupIndex) {
+    let entry = headingRefBinders.get(groupKey)
+    if (entry) {
+      entry.groupIndex = groupIndex
+      const el = elementByHeadingKey.get(groupKey)
+      const meta = el ? observedElements.get(el) : null
+      if (meta) meta.isFirstHeading = groupIndex === 0
+      return entry.fn
+    }
+    entry = {
+      groupIndex,
+      fn: (el) => {
+        bindHeadingElement(groupKey, entry.groupIndex, el)
+        if (!el) headingRefBinders.delete(groupKey)
+      },
+    }
+    headingRefBinders.set(groupKey, entry)
+    return entry.fn
   }
 
   function detachScroller() {
@@ -687,6 +765,8 @@ export function useTrackerVirtualList({
     observedElements.clear()
     elementByCardKey.clear()
     elementByHeadingKey.clear()
+    cardRefBinders.clear()
+    headingRefBinders.clear()
   })
 
   return {
@@ -695,6 +775,8 @@ export function useTrackerVirtualList({
     virtualGroups,
     bindCardElement,
     bindHeadingElement,
+    getCardRefBinder,
+    getHeadingRefBinder,
     scrollToItem,
     refreshWindow: () => updateWindow({ force: true }),
   }

@@ -1,29 +1,31 @@
 from __future__ import annotations
 
+from io import BytesIO
+import os
+from pathlib import Path
+import tempfile
 from typing import List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
+from PIL import Image, ImageOps
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.db import get_db
-from app.models import MediaAsset, TranscodeJob
-from app.runtime_state import cleanup_old_transcode_entries, transcode_progress
-from app.services.auth import get_request_user, get_user_from_session, require_admin
+from app.models import MediaAsset
+from app.services.auth import require_admin
 from app.services.file_access import (
     filter_items_by_permission,
     require_file_browser_access,
     require_file_browser_read_access,
     require_user_file_browser_read_access,
 )
-from app.services.horizons_fresh import require_horizon_project_access
 from app.services.media_serving import MAX_CUSTOM_THUMBNAIL_BYTES, DownloadAuditSpec, media_target, serve_download, serve_thumbnail, serve_zip_entries
 from app.services.upload_payloads import read_bounded_upload, require_valid_image
-from app.services.project_access import require_project_auth, resolve_authorized_legacy_project_media_target
 from app.services.project_content_gateway import AuthorizedZipRequest, NasAuthPolicy
-from app.services.projects import get_project_dir
 from app.services.media import (
     IMAGE_EXTENSIONS,
     format_size,
@@ -34,11 +36,17 @@ from app.services.media import (
     needs_transcode,
 )
 from app.services.media_metadata import get_cached_video_info
-from app.services.media_assets import merge_media_asset_metadata, register_media_asset
+from app.services.media_assets import (
+    batch_existing_media_assets,
+    media_asset_matches_stat,
+    merge_media_asset_metadata,
+    register_media_asset,
+)
 from app.services.network_paths import file_network_path
 from app.services.media_resolution import folder_thumbnail_cache_path, generated_thumbnail_cache_path_for_identity, resolve_media_asset_path, resolve_media_target, thumbnail_cache_path_for_browser
-from app.services.share_access import _resolve_horizons_media_target_by_refs, is_horizons_share_project, require_path_within_shared_root, resolve_shared_horizons_object_target, resolve_shared_media_target, validate_share
-from app.services.uploads import UPLOAD_SCOPE_SHARED, get_latest_upload_metadata
+from app.services.share_access import require_path_within_shared_root, validate_share
+from app.services.uploads import UPLOAD_SCOPE_SHARED, batch_latest_upload_metadata
+from app.services.user_access import is_admin_user
 from app.services.zip_utils import new_zip_discovery_budget
 
 router = APIRouter(tags=['files'])
@@ -81,8 +89,8 @@ def list_files(
     breadcrumbs, and `network_path`: the folder's full path for Windows, macOS
     and smb:// when its storage has a network path.
     """
-    user = get_user_from_session(vueio_session)
     # Only a validated share sets the root; a caller cannot choose it.
+    user = None
     share_root = ''
 
     if share_id:
@@ -90,13 +98,12 @@ def list_files(
         if not share.is_folder:
             raise HTTPException(status_code=400, detail='Share is not a folder')
         share_root = share.path or ''
-        user = None
         if share_root and not path:
             path = share_root
         if share_root and path:
             path = require_path_within_shared_root(share_root, path)
     else:
-        require_file_browser_access(vueio_session, path if path else '')
+        user = require_file_browser_access(vueio_session, path if path else '')
 
     target = get_safe_path(path if path else share_root)
     if not target.exists():
@@ -105,12 +112,14 @@ def list_files(
         raise HTTPException(status_code=400, detail='Not a directory')
 
     items = []
+    file_stats: dict[str, os.stat_result] = {}
+    media_root_resolved = settings.MEDIA_ROOT.resolve()
     for entry in target.iterdir():
         if entry.is_symlink() or entry.name.startswith('.') or entry.name in HIDDEN_FOLDERS:
             continue
 
         rel_path = str(entry.relative_to(settings.MEDIA_ROOT))
-        if target == settings.MEDIA_ROOT.resolve():
+        if target == media_root_resolved:
             try:
                 get_safe_path(rel_path)
             except HTTPException as exc:
@@ -130,6 +139,7 @@ def list_files(
                 'custom_thumbnail': has_custom_thumb,
             })
         elif is_video(entry):
+            file_stats[rel_path] = stat
             items.append({
                 'name': entry.name,
                 'path': rel_path,
@@ -142,6 +152,7 @@ def list_files(
                 'needs_transcode': needs_transcode(entry),
             })
         else:
+            file_stats[rel_path] = stat
             ext = entry.suffix.lower()
             item = {
                 'name': entry.name,
@@ -160,15 +171,31 @@ def list_files(
     if not share_root and user:
         items = filter_items_by_permission(user, items)
 
+    file_paths = [item['path'] for item in items if item.get('type') != 'folder' and item.get('path')]
+    existing_assets = batch_existing_media_assets(db, None, 'media_root', file_paths)
+    upload_meta_by_path = batch_latest_upload_metadata(db, scope_type=UPLOAD_SCOPE_SHARED, final_paths=file_paths)
+    dirty = False
     for item in items:
         if item.get('type') == 'folder':
             continue
-        asset = register_media_asset(db, None, item.get('path') or '', storage_scope='media_root')
+        item_path = item.get('path') or ''
+        normalized_item_path = item_path.strip('/')
+        existing = existing_assets.get(normalized_item_path)
+        item_stat = file_stats.get(item_path)
+        if existing is not None and item_stat is not None and media_asset_matches_stat(existing, item_stat):
+            asset = existing
+        else:
+            asset = register_media_asset(db, None, item_path, storage_scope='media_root', commit=False)
+            if asset is not None:
+                dirty = True
         if asset:
             item.update(merge_media_asset_metadata(item, asset))
-        item.update(get_latest_upload_metadata(db, scope_type=UPLOAD_SCOPE_SHARED, final_path=item.get('path') or '') or {})
+        upload_meta = upload_meta_by_path.get(normalized_item_path)
+        if upload_meta:
+            item.update(upload_meta)
 
-    db.commit()
+    if dirty:
+        db.commit()
 
     items.sort(key=lambda item: (item['type'] != 'folder', item['name'].lower()))
     parts = path.strip('/').split('/') if path else []
@@ -261,10 +288,10 @@ def get_thumbnail(path: str, refresh: int | None = None, cached_only: bool = Fal
     work. `refresh` deletes the cached thumbnail first. Only people who can
     remake the thumbnail with delete_thumbnail can use `refresh`.
     """
-    require_file_browser_read_access(vueio_session, path)
-    if refresh:
+    user = require_file_browser_read_access(vueio_session, path)
+    if refresh and not is_admin_user(user):
         # A refresh makes the server do the work again; readers cannot force it.
-        require_nas_thumbnail_mutation_access(vueio_session, path)
+        raise HTTPException(status_code=403, detail='Admin access required')
     file_path = get_safe_path(path)
     if not file_path.exists():
         raise HTTPException(status_code=404, detail='File not found')
@@ -325,6 +352,38 @@ def delete_thumbnail(path: str, vueio_session: str | None = Cookie(None)):
     return {'status': 'deleted' if deleted else 'not_found'}
 
 
+def _prepare_folder_thumbnail_target(vueio_session: str | None, target_path: str) -> Path:
+    require_nas_thumbnail_mutation_access(vueio_session, target_path)
+    folder_path = get_safe_path(target_path)
+    if not folder_path.is_dir():
+        raise HTTPException(status_code=400, detail='Target must be a folder')
+    return folder_thumbnail_cache_path(target_path)
+
+
+def _save_resized_folder_thumbnail(contents: bytes, thumb_path: Path) -> None:
+    require_valid_image(contents, detail='Thumbnail image is invalid')
+    with Image.open(BytesIO(contents)) as raw_image:
+        image = ImageOps.exif_transpose(raw_image)
+        if image.mode in {'RGBA', 'LA'} or (image.mode == 'P' and 'transparency' in image.info):
+            rgba = image.convert('RGBA')
+            background = Image.new('RGB', rgba.size, (18, 18, 22))
+            background.paste(rgba, mask=rgba.split()[3])
+            image = background
+        elif image.mode != 'RGB':
+            image = image.convert('RGB')
+        image.thumbnail((640, 640), Image.Resampling.LANCZOS)
+        thumb_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f'.{thumb_path.name}.', suffix='.tmp', dir=thumb_path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                image.save(handle, format='JPEG', quality=85, optimize=True)
+            os.replace(tmp_path, thumb_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
 @router.post('/api/folder-thumbnail/upload', summary='Upload a folder thumbnail')
 async def upload_folder_thumbnail(
     target_path: str = Form(...),
@@ -336,20 +395,13 @@ async def upload_folder_thumbnail(
     `target_path` is the folder, relative to the media root. The image must be
     20 MiB or smaller. It replaces the old custom thumbnail.
     """
-    require_nas_thumbnail_mutation_access(vueio_session, target_path)
-    folder_path = get_safe_path(target_path)
-    if not folder_path.is_dir():
-        raise HTTPException(status_code=400, detail='Target must be a folder')
-
-    thumb_path = folder_thumbnail_cache_path(target_path)
+    thumb_path = await run_in_threadpool(_prepare_folder_thumbnail_target, vueio_session, target_path)
     contents = await read_bounded_upload(
         file,
         max_bytes=MAX_CUSTOM_THUMBNAIL_BYTES,
         too_large_detail='Thumbnail image is too large',
     )
-    require_valid_image(contents, detail='Thumbnail image is invalid')
-    with open(thumb_path, 'wb') as handle:
-        handle.write(contents)
+    await run_in_threadpool(_save_resized_folder_thumbnail, contents, thumb_path)
     return {'status': 'success'}
 
 
@@ -388,80 +440,6 @@ def get_folder_thumbnail(path: str, vueio_session: str | None = Cookie(None)):
     if thumb_path.exists():
         return FileResponse(thumb_path, media_type='image/jpeg')
     raise HTTPException(status_code=404, detail='No custom thumbnail')
-
-
-@router.get('/api/transcode-status', summary='Get transcode progress')
-def transcode_status(
-    path: str | None = None,
-    project_id: str | None = None,
-    share_id: str | None = None,
-    share_token: str | None = None,
-    horizons_media_asset_id: str | None = None,
-    horizons_shot_version_id: str | None = None,
-    vueio_session: str | None = Cookie(None),
-    x_vueio_agent_key: str | None = Header(None),
-    db: Session = Depends(get_db),
-):
-    """Return the status and progress of the playback transcode of a video.
-
-    For a project, send `project_id` with `horizons_shot_version_id` or
-    `horizons_media_asset_id`. For a storage file, send only `path`, relative
-    to the media root. `status` is 'none', 'processing', 'complete' or 'error'.
-    `progress` is a percentage.
-    """
-    cleanup_old_transcode_entries()
-
-    job_key = None
-
-    if share_id:
-        share = validate_share(share_id, None, db, ['file', 'folder', 'project-file', 'project-folder', 'project', 'tracker'], share_token=share_token, track_access=False)
-        if is_horizons_share_project(share) and (horizons_media_asset_id or horizons_shot_version_id):
-            _full_path, job_key, _storage_scope, _asset_id, _canonical_path = resolve_shared_horizons_object_target(
-                share,
-                db,
-                horizons_media_asset_id=horizons_media_asset_id,
-                horizons_shot_version_id=horizons_shot_version_id,
-            )
-        else:
-            if not path:
-                raise HTTPException(status_code=400, detail='Path is required')
-            _full_path, job_key = resolve_shared_media_target(share, path, db=db)
-    elif project_id and (horizons_media_asset_id or horizons_shot_version_id):
-        user, auth_mode = get_request_user(vueio_session, x_vueio_agent_key)
-        require_horizon_project_access(db, project_id, user, auth_mode=auth_mode, required_role='viewer')
-        _full_path, job_key, _storage_scope, _asset_id, _canonical_path = _resolve_horizons_media_target_by_refs(
-            db,
-            project_id,
-            horizons_media_asset_id=horizons_media_asset_id,
-            horizons_shot_version_id=horizons_shot_version_id,
-        )
-    elif project_id:
-        if not path:
-            raise HTTPException(status_code=400, detail='Path is required')
-        if not (get_project_dir(project_id) / 'project.json').exists():
-            raise HTTPException(status_code=409, detail='Horizons projects must use explicit media object refs')
-        user = require_project_auth(project_id, vueio_session)
-        full_path, resolved_job_key, _storage_scope = resolve_authorized_legacy_project_media_target(project_id, path, user)
-        if not full_path:
-            raise HTTPException(status_code=404, detail='File not found')
-        job_key = resolved_job_key or path
-    else:
-        if not path:
-            raise HTTPException(status_code=400, detail='Path is required')
-        require_file_browser_read_access(vueio_session, path)
-        full_path, resolved_job_key, _storage_scope = resolve_media_target(path, storage_scope='media_root')
-        if not full_path:
-            raise HTTPException(status_code=404, detail='File not found')
-        job_key = resolved_job_key or path
-
-    if not job_key:
-        return {'status': 'none', 'progress': 0}
-    if job_key in transcode_progress:
-        return transcode_progress[job_key]
-    job = db.query(TranscodeJob).filter(TranscodeJob.file_path == job_key).first()
-    if not job:
-        return {'status': 'none', 'progress': 0}
-    return {'status': job.status, 'progress': job.progress}
 
 
 @router.get('/api/download')

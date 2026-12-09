@@ -17,7 +17,7 @@ services:
         max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
+      interval: 30s
       timeout: 5s
       retries: 20
     networks:
@@ -118,7 +118,7 @@ services:
         - python
         - -c
         - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=3).read()"
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 12
       start_period: 20s
@@ -151,7 +151,7 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 12
       start_period: 10s

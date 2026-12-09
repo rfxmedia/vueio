@@ -12,12 +12,11 @@ from functools import lru_cache
 from pathlib import Path
 
 from fastapi import HTTPException
-from fastapi.responses import FileResponse
 
 from app.db import SessionLocal
 from app.models import HorizonShotVersion, HorizonTracker, TranscodeJob
 from app.runtime_state import executor, transcode_cancel_requested, transcode_processes, transcode_progress
-from app.services.media import get_file_hash, is_video
+from app.services.media import cached_file_response, get_file_hash, is_video
 from app.services.media_encoding import can_decode_on_cuda
 from app.services.media_processing import MediaProcess
 from app.services.media_resolution import source_signature, transcode_cache_path_for_identity
@@ -271,8 +270,14 @@ def comparison_status(db, pair: Comparison, *, retry=False, start=True):
     return {**pair.info, 'status': 'queued', 'progress': 0}
 
 
-def comparison_file(pair: Comparison, *, filename: str | None = None):
+def comparison_file(pair: Comparison, *, filename: str | None = None, request=None):
     touch_transcode_access(pair.key)
     if not pair.output.is_file():
         raise HTTPException(404, 'Prepare the comparison again.')
-    return FileResponse(pair.output, filename=filename, media_type='video/mp4', headers={'Cache-Control': 'private, no-store'})
+    return cached_file_response(
+        pair.output,
+        request=request,
+        filename=filename,
+        media_type='video/mp4',
+        headers={'Cache-Control': 'private, max-age=86400'},
+    )

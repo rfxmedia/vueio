@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import MediaAsset
 from app.services.file_access import require_file_browser_read_access
-from app.services.auth import get_user_from_session
+from app.services.auth import get_request_agent_key
 from app.services.model_preview import save_model_thumbnail, serve_model
 from app.services.media_serving import HlsRouteBuilder, media_target, serve_file, serve_hls_asset, serve_hls_manifest, serve_hls_status
 from app.services.media_resolution import resolve_media_asset_path, resolve_media_target
@@ -36,7 +36,7 @@ def _resolve_stream_target(
     db: Session,
 ):
     if media_asset_id and not share_id and not project_id:
-        require_file_browser_read_access(vueio_session, path)
+        user = require_file_browser_read_access(vueio_session, path)
         asset = db.query(MediaAsset).filter(MediaAsset.id == media_asset_id).first()
         if (
             not asset
@@ -48,12 +48,12 @@ def _resolve_stream_target(
         full_path, job_key, _scope = resolve_media_asset_path(asset, db=db)
         if not full_path:
             raise HTTPException(status_code=410, detail='Media asset is unavailable')
-        return full_path, job_key
+        return full_path, job_key, user
 
     if share_id:
         share = validate_share(share_id, None, db, ['file', 'folder', 'project-file', 'project-folder', 'project', 'tracker'], share_token=share_token, track_access=False)
         full_path, job_key = resolve_shared_media_target(share, path, db=db)
-        return full_path, job_key
+        return full_path, job_key, None
 
     if project_id:
         if not _is_legacy_project(project_id):
@@ -62,18 +62,19 @@ def _resolve_stream_target(
         full_path, job_key, _storage_scope = resolve_authorized_legacy_project_media_target(project_id, path, user)
         if not full_path or not full_path.exists():
             raise HTTPException(status_code=404, detail='File not found')
-        return full_path, job_key or path
+        return full_path, job_key or path, user
 
-    require_file_browser_read_access(vueio_session, path)
+    user = require_file_browser_read_access(vueio_session, path)
     full_path, job_key, _storage_scope = resolve_media_target(path, storage_scope='media_root')
     if not full_path or not full_path.exists():
         raise HTTPException(status_code=404, detail='File not found')
-    return full_path, job_key or path
+    return full_path, job_key or path, user
 
 
 @router.get('/api/stream')
 def stream_video(
     path: str,
+    request: Request,
     share_id: str | None = None,
     share_token: str | None = None,
     project_id: str | None = None,
@@ -83,7 +84,7 @@ def stream_video(
     x_vueio_agent_key: str | None = Header(None),
     db: Session = Depends(get_db),
 ):
-    full_path, transcode_key = _resolve_stream_target(
+    full_path, transcode_key, _user = _resolve_stream_target(
         path=path,
         share_id=share_id,
         share_token=share_token,
@@ -92,7 +93,7 @@ def stream_video(
         vueio_session=vueio_session,
         db=db,
     )
-    return serve_file(media_target(full_path, transcode_key or path), db)
+    return serve_file(media_target(full_path, transcode_key or path), db, request=request)
 
 
 @router.get('/api/hls/status')
@@ -105,7 +106,7 @@ def hls_status(
     vueio_session: str | None = Cookie(None),
     db: Session = Depends(get_db),
 ):
-    full_path, job_key = _resolve_stream_target(
+    full_path, job_key, _user = _resolve_stream_target(
         path=path,
         share_id=None,
         share_token=None,
@@ -126,7 +127,7 @@ def hls_manifest(
     vueio_session: str | None = Cookie(None),
     db: Session = Depends(get_db),
 ):
-    full_path, job_key = _resolve_stream_target(
+    full_path, job_key, _user = _resolve_stream_target(
         path=path,
         share_id=None,
         share_token=None,
@@ -144,6 +145,7 @@ def hls_manifest(
 def hls_asset(
     asset_path: str,
     path: str,
+    request: Request,
     hls_generation: str | None = None,
     project_id: str | None = None,
     media_asset_id: str | None = None,
@@ -151,7 +153,7 @@ def hls_asset(
     vueio_session: str | None = Cookie(None),
     db: Session = Depends(get_db),
 ):
-    _full_path, job_key = _resolve_stream_target(
+    _full_path, job_key, _user = _resolve_stream_target(
         path=path,
         share_id=None,
         share_token=None,
@@ -167,32 +169,39 @@ def hls_asset(
         asset_path=asset_path,
         build_asset_url=HlsRouteBuilder('/api/hls/asset', query),
         hls_generation=hls_generation,
+        request=request,
     )
+
+
+def _is_thumbnail_publisher(user: dict | None) -> bool:
+    # Match the file browser thumbnail policy: only human administrators change it.
+    return bool(user and not get_request_agent_key() and is_admin_user(user))
 
 
 @router.api_route('/api/model', methods=['GET', 'POST'])
 def model_file(path: str, request: Request, resource: str = 'manifest', name: str = '', frame: int = 0, generation: str = '',
                project_id: str | None = None, media_asset_id: str | None = None, horizons_media_asset_id: str | None = None,
                vueio_session: str | None = Cookie(None), db: Session = Depends(get_db)):
-    full_path, identity = _resolve_stream_target(path=path, share_id=None, share_token=None, project_id=project_id,
-                                                 media_asset_id=media_asset_id or horizons_media_asset_id,
-                                                 vueio_session=vueio_session, db=db)
+    full_path, identity, user = _resolve_stream_target(path=path, share_id=None, share_token=None, project_id=project_id,
+                                                       media_asset_id=media_asset_id or horizons_media_asset_id,
+                                                       vueio_session=vueio_session, db=db)
     return serve_model(full_path, identity, db, resource=resource, name=name, frame=frame,
-                       generation=generation, retry=request.method == 'POST', publisher=_is_thumbnail_publisher(vueio_session))
-
-
-def _is_thumbnail_publisher(vueio_session: str | None) -> bool:
-    # Match the file browser thumbnail policy: only administrators change it.
-    return is_admin_user(get_user_from_session(vueio_session, allow_agent_fallback=False))
+                       generation=generation, retry=request.method == 'POST', publisher=_is_thumbnail_publisher(user),
+                       request=request)
 
 
 @router.put('/api/model')
 async def put_model_thumbnail(path: str, generation: str, file: UploadFile = File(...), project_id: str | None = None,
                               media_asset_id: str | None = None, horizons_media_asset_id: str | None = None,
                               vueio_session: str | None = Cookie(None), db: Session = Depends(get_db)):
-    full_path, _identity = await run_in_threadpool(
-        _resolve_stream_target, path=path, share_id=None, share_token=None, project_id=project_id,
-        media_asset_id=media_asset_id or horizons_media_asset_id, vueio_session=vueio_session, db=db)
-    if not _is_thumbnail_publisher(vueio_session):
-        raise HTTPException(status_code=403, detail='Only administrators can set this thumbnail.')
+    def _authorize():
+        full_path, _identity, user = _resolve_stream_target(
+            path=path, share_id=None, share_token=None, project_id=project_id,
+            media_asset_id=media_asset_id or horizons_media_asset_id, vueio_session=vueio_session, db=db,
+        )
+        if not _is_thumbnail_publisher(user):
+            raise HTTPException(status_code=403, detail='Only administrators can set this thumbnail.')
+        return full_path
+
+    full_path = await run_in_threadpool(_authorize)
     return await save_model_thumbnail(full_path, file, generation)

@@ -1,4 +1,4 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, inject, provide, reactive, ref } from 'vue'
 import api, { buildShareCredentialQuery } from '../lib/api'
 import { useAppChromeStore } from '../ownership/appChrome'
 import { useFileBrowserStore } from '../ownership/fileBrowser'
@@ -192,7 +192,9 @@ function countLabel(value) {
   return String(value)
 }
 
-export function useContextNavigator() {
+const contextNavigatorKey = Symbol('vueio.contextNavigator')
+
+function createContextNavigator() {
   const { activeModule, goToProjects } = useAppChromeStore()
   const { currentUser } = useSessionAuthStore()
   const { shareMode } = useShareAccessContext()
@@ -520,4 +522,14 @@ export function useContextNavigator() {
     isGroupOpen,
     toggleGroup,
   }
+}
+
+export function provideContextNavigator() {
+  const navigator = createContextNavigator()
+  provide(contextNavigatorKey, navigator)
+  return navigator
+}
+
+export function useContextNavigator() {
+  return inject(contextNavigatorKey, null) || createContextNavigator()
 }

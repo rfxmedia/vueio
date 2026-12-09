@@ -658,7 +658,10 @@ export function useTrackerViewerController({
   const trackerViewerShots = computed(() => {
     if (!currentTrackerRef.value || !currentMediaRef.value?._openedFromTracker) return []
     const mode = trackerViewerMode.value || 'latest'
-    return trackerShotsForDisplay.value.filter(shot => Boolean(buildTrackerViewerItem(shot, mode)))
+    return trackerShotsForDisplay.value.filter((shot) => {
+      const version = getTrackerPlaybackVersion(shot, mode)
+      return Boolean(version?.path || version?.file_path)
+    })
   })
   const currentTrackerViewerIndex = computed(() => currentTrackerViewerShot.value
     ? trackerViewerShots.value.findIndex(shot => shot?.shot_id === currentTrackerViewerShot.value?.shot_id)

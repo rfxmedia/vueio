@@ -502,7 +502,7 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import VMediaThumbnail from '../components/media/VMediaThumbnail.vue'
 import { VMenu, VModal } from '../components/primitives'
 import { getTrackerStatusColor, getTrackerStatusTextColor } from '../lib/trackerCatalogs'
@@ -653,12 +653,14 @@ function scheduleSave() {
 function flushSave() {
   if (!canManagePage.value || autosaveState.value !== 'dirty') return
   window.clearTimeout(saveTimer)
+  saveTimer = null
   saveNow()
 }
 
 async function saveNow() {
   if (!canManagePage.value || !draft.value?.title?.trim()) return
   window.clearTimeout(saveTimer)
+  saveTimer = null
   saveVersion += 1
   const mySaveVersion = saveVersion
   autosaveState.value = 'saving'
@@ -678,9 +680,17 @@ async function saveNow() {
   autosaveState.value = 'saved'
   window.clearTimeout(savedStateTimer)
   savedStateTimer = window.setTimeout(() => {
+    savedStateTimer = null
     if (autosaveState.value === 'saved') autosaveState.value = 'idle'
   }, 1200)
 }
+
+onBeforeUnmount(() => {
+  window.clearTimeout(saveTimer)
+  saveTimer = null
+  window.clearTimeout(savedStateTimer)
+  savedStateTimer = null
+})
 
 function makeBlock(type) {
   const id = `block-${Math.random().toString(36).slice(2, 10)}`

@@ -182,18 +182,18 @@
                     <span
                       v-if="p.due_date"
                       class="v-project-meta-item"
-                      :class="projectDueClass(p)"
-                      :title="`Due ${formatDate(p.due_date)}`"
+                      :class="projectMeta(p).dueClass"
+                      :title="projectMeta(p).dueTitle"
                     >
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/>
                         <line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>
                       </svg>
-                      {{ projectDueLabel(p) }}
+                      {{ projectMeta(p).dueLabel }}
                     </span>
-                    <span v-else class="v-project-meta-item is-updated" :title="projectActivityTitle(p)">
+                    <span v-else class="v-project-meta-item is-updated" :title="projectMeta(p).activityTitle">
                       <svg class="icon"><use href="#icon-clock" /></svg>
-                      {{ formatProjectDate(p.updated_at) }}
+                      {{ projectMeta(p).updatedLabel }}
                     </span>
                   </div>
 
@@ -260,14 +260,17 @@
               <!-- Title + subtle subtitle -->
               <div class="v-project-list-main">
                 <div class="v-project-list-title">{{ p.title }}</div>
-                <div class="v-project-list-subtitle">
+                <div
+                  class="v-project-list-subtitle"
+                  :class="{ 'has-desktop-subtitle': p.storage_read_only || projectMeta(p).flagOfflineMedia }"
+                >
                   <span v-if="p.storage_read_only" class="v-project-status-inline is-readonly" :title="readOnlyExplanation">
                     <svg class="icon"><use href="#icon-lock" /></svg>
                     Read-only
                     <svg class="icon v-project-readonly-info"><use href="#icon-info" /></svg>
                   </span>
                   <ProjectStatusControl class="v-project-status-mobile" :project="p" :editable="canOpenProjectSettingsItem(p)" />
-                  <span v-if="shouldFlagOfflineMedia(p)" class="v-project-capability-inline is-warning">
+                  <span v-if="projectMeta(p).flagOfflineMedia" class="v-project-capability-inline is-warning">
                     <svg class="icon"><use href="#icon-alert" /></svg>
                     {{ p.storage_available === false ? 'Storage unavailable' : 'Check media' }}
                   </span>
@@ -275,7 +278,7 @@
                     <span>{{ p.shot_count }} shot{{ p.shot_count !== 1 ? 's' : '' }}</span>
                     <template v-if="p.due_date">
                       <span class="v-project-meta-sep" aria-hidden="true">·</span>
-                      <span :class="projectDueClass(p)">{{ projectDueSummary(p) }}</span>
+                      <span :class="projectMeta(p).dueClass">{{ projectMeta(p).dueSummary }}</span>
                     </template>
                   </span>
                 </div>
@@ -303,13 +306,13 @@
                     <rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/>
                     <line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>
                   </svg>
-                  <span :class="projectDueClass(p)">{{ projectDueLabel(p) }}</span>
+                  <span :class="projectMeta(p).dueClass">{{ projectMeta(p).dueLabel }}</span>
                 </template>
                 <span v-else class="v-project-list-due-empty">Not set</span>
               </div>
 
-              <div class="v-project-list-updated" :title="projectActivityTitle(p)">
-                {{ formatProjectDate(p.updated_at) }}
+              <div class="v-project-list-updated" :title="projectMeta(p).activityTitle">
+                {{ projectMeta(p).updatedLabel }}
               </div>
 
               <!-- More Actions -->
@@ -504,58 +507,60 @@ function parsedProjectDate(value) {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
-function formatProjectDate(value) {
-  const date = parsedProjectDate(value)
-  return date ? projectDateFormatter.format(date) : 'Not recorded'
-}
+const EMPTY_PROJECT_META = Object.freeze({
+  dueTitle: '',
+  dueLabel: 'Not set',
+  dueSummary: '',
+  dueClass: Object.freeze({ 'is-overdue': false, 'is-due-soon': false }),
+  updatedLabel: 'Not recorded',
+  activityTitle: 'Not recorded',
+  flagOfflineMedia: false,
+})
 
-function formatCompactProjectDate(value) {
-  const date = parsedProjectDate(value)
-  return date ? projectCompactDateFormatter.format(date) : 'Not set'
-}
-
-function isProjectOverdue(project) {
-  if (!project?.due_date || canonicalProjectStatus(project.status) === 'done') return false
-  const dueDate = parsedProjectDate(project.due_date)
-  if (!dueDate) return false
-  dueDate.setHours(23, 59, 59, 999)
-  return dueDate.getTime() < Date.now()
-}
-
-function isProjectDueSoon(project) {
-  if (!project?.due_date || canonicalProjectStatus(project.status) === 'done' || isProjectOverdue(project)) return false
-  const dueDate = parsedProjectDate(project.due_date)
-  if (!dueDate) return false
-  dueDate.setHours(23, 59, 59, 999)
-  const cutoff = new Date()
+const projectDisplayMetaMap = computed(() => {
+  const map = new Map()
+  const nowMs = Date.now()
+  const cutoff = new Date(nowMs)
   cutoff.setDate(cutoff.getDate() + 7)
   cutoff.setHours(23, 59, 59, 999)
-  return dueDate.getTime() <= cutoff.getTime()
-}
+  const soonCutoffMs = cutoff.getTime()
 
-function projectDueClass(project) {
-  return {
-    'is-overdue': isProjectOverdue(project),
-    'is-due-soon': isProjectDueSoon(project),
+  for (const project of projects.value || []) {
+    if (!project) continue
+    const isDone = canonicalProjectStatus(project.status) === 'done'
+    const dueDate = parsedProjectDate(project.due_date)
+    let isOverdue = false
+    let isDueSoon = false
+    if (dueDate && !isDone) {
+      dueDate.setHours(23, 59, 59, 999)
+      const dueMs = dueDate.getTime()
+      isOverdue = dueMs < nowMs
+      isDueSoon = !isOverdue && dueMs <= soonCutoffMs
+    }
+    const compactDue = dueDate ? projectCompactDateFormatter.format(dueDate) : 'Not set'
+    const dueLabel = isOverdue ? `Overdue ${compactDue}` : compactDue
+    const dueSummary = isOverdue ? dueLabel : `Due ${compactDue}`
+    const dueTitle = project.due_date ? `Due ${formatDate(project.due_date)}` : ''
+
+    const updatedDate = parsedProjectDate(project.updated_at)
+    const updatedLabel = updatedDate ? projectDateFormatter.format(updatedDate) : 'Not recorded'
+    const activityTitle = updatedLabel === 'Not recorded' ? updatedLabel : `Updated ${updatedLabel}`
+
+    map.set(project.id, {
+      dueTitle,
+      dueLabel,
+      dueSummary,
+      dueClass: { 'is-overdue': isOverdue, 'is-due-soon': isDueSoon },
+      updatedLabel,
+      activityTitle,
+      flagOfflineMedia: Boolean(project.has_offline_media && !isDone),
+    })
   }
-}
+  return map
+})
 
-function projectDueLabel(project, includeOverdue = true) {
-  const label = formatCompactProjectDate(project?.due_date)
-  return includeOverdue && isProjectOverdue(project) ? `Overdue ${label}` : label
-}
-
-function projectDueSummary(project) {
-  return isProjectOverdue(project) ? projectDueLabel(project) : `Due ${projectDueLabel(project, false)}`
-}
-
-function projectActivityTitle(project) {
-  const activityDate = formatProjectDate(project?.updated_at)
-  return activityDate === 'Not recorded' ? activityDate : `Updated ${activityDate}`
-}
-
-function shouldFlagOfflineMedia(project) {
-  return Boolean(project?.has_offline_media && canonicalProjectStatus(project.status) !== 'done')
+function projectMeta(project) {
+  return projectDisplayMetaMap.value.get(project?.id) || EMPTY_PROJECT_META
 }
 
 function projectInitials(p) {
@@ -624,6 +629,8 @@ function projectInitials(p) {
 /* ─── Project Cards ───────────────────────────────────────────────────────── */
 
 .v-project-card {
+  position: relative;
+  min-width: 0;
   min-height: 100%;
   display: flex;
   flex-direction: column;
@@ -879,6 +886,8 @@ function projectInitials(p) {
 /* ─── Projects Grid ───────────────────────────────────────────────────────── */
 
 .v-projects-grid {
+  position: relative;
+  display: grid;
   isolation: isolate;
   grid-template-columns: repeat(auto-fill, minmax(272px, 1fr));
   gap: 16px;
@@ -912,9 +921,16 @@ function projectInitials(p) {
   opacity: 1;
 }
 
+@media (hover: hover) {
+  .v-project-card:not(:hover, :focus-within, .has-open-menu) .v-project-menu {
+    opacity: 0;
+  }
+}
+
 .v-project-card.has-open-menu {
   z-index: 40;
   overflow: visible;
+  content-visibility: visible;
 }
 
 /* ─── Projects List View ──────────────────────────────────────────────────── */
@@ -1021,7 +1037,7 @@ function projectInitials(p) {
 
 /* On desktop, a row with no warnings keeps its title centred. */
 @media (min-width: 769px) {
-  .v-project-list-subtitle:not(:has(> :not(.v-project-status-mobile, .v-project-list-meta-mobile))) {
+  .v-project-list-subtitle:not(.has-desktop-subtitle) {
     display: none;
   }
 }

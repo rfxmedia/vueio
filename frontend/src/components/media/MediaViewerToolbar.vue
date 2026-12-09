@@ -23,9 +23,9 @@
         <div ref="progressBarEl" class="timeline-progress"></div>
         <div ref="progressHandleEl" class="timeline-handle" aria-hidden="true"></div>
         <div
+          ref="scrubPreviewPopoverEl"
           class="scrub-preview-popover"
           :class="{ 'is-visible': showScrubPreview, 'is-ready': scrubPreviewReady, 'is-loading': !scrubPreviewReady, 'has-comment': scrubPreviewComment }"
-          :style="scrubPreviewStyle"
           aria-hidden="true"
         >
           <div class="scrub-preview-frame">
@@ -42,7 +42,7 @@
               @error="handleScrubPreviewError"
             ></video>
           </div>
-          <div class="scrub-preview-time">{{ formatTimecode(scrubPreviewTime) }}</div>
+          <div ref="scrubPreviewTimeEl" class="scrub-preview-time"></div>
           <div v-if="scrubPreviewComment" class="scrub-preview-comment">
             <div class="scrub-preview-comment__meta">
               <span class="scrub-preview-comment__author">{{ scrubPreviewCommentAuthor }}</span>
@@ -427,6 +427,8 @@ watch(
   () => writeClockDom(clockTime()),
   { immediate: true, flush: 'post' },
 )
+const scrubPreviewPopoverEl = ref(null)
+const scrubPreviewTimeEl = ref(null)
 const scrubPreviewVideoEl = ref(null)
 const volumeSliderEl = ref(null)
 const qualityMenuOpen = ref(false)
@@ -437,8 +439,6 @@ const frameCaptureIncludeComment = ref(true)
 const isTimelineDragging = ref(false)
 const volumeSliderDragging = ref(false)
 const scrubPreviewVisible = ref(false)
-const scrubPreviewTime = ref(0)
-const scrubPreviewX = ref(0)
 const scrubPreviewComment = ref(null)
 const scrubPreviewReady = ref(false)
 const scrubPreviewSupported = ref(true)
@@ -447,9 +447,6 @@ const frameCopyError = ref('')
 const volumePercent = computed(() => `${Math.round(props.playerVolume * 100)}%`)
 const canUseScrubPreview = computed(() => Boolean(scrubPreviewSupported.value && props.scrubPreviewSourceUrl && props.duration > 0))
 const showScrubPreview = computed(() => scrubPreviewVisible.value && (canUseScrubPreview.value || scrubPreviewComment.value))
-const scrubPreviewStyle = computed(() => ({
-  '--scrub-preview-x': `${scrubPreviewX.value}px`,
-}))
 const scrubPreviewCommentText = computed(() => {
   const comment = scrubPreviewComment.value
   const text = String(comment?.text || '').trim()
@@ -515,8 +512,15 @@ let scrubPreviewSeekFrame = 0
 let scrubPreviewPendingTime = null
 let scrubPreviewLastSeekAt = 0
 let scrubPreviewHideTimer = 0
+let timelineMoveFrame = 0
+let pendingTimelineMoveClientX = null
+let lastScrubPreviewX = -1
+let lastScrubTimelineWidth = -1
+let lastScrubTimeText = ''
 let frameCopyFeedbackTimer = 0
 let timelinePointerRect = null
+let volumeSliderRect = null
+let lastAppliedPointerVolume = null
 const SCRUB_PREVIEW_SEEK_INTERVAL_MS = 80
 
 function commentMarkerStyle(comment) {
@@ -599,8 +603,7 @@ function handleVolumeSliderInput(event) {
 }
 
 function getVolumeFromPointer(event) {
-  const slider = volumeSliderEl.value
-  const rect = slider?.getBoundingClientRect?.()
+  const rect = volumeSliderRect || volumeSliderEl.value?.getBoundingClientRect?.()
   if (!rect?.width) return props.playerVolume
   const clientX = Number(event?.clientX)
   if (!Number.isFinite(clientX)) return props.playerVolume
@@ -608,11 +611,16 @@ function getVolumeFromPointer(event) {
   return Math.round(pct * 100) / 100
 }
 
-function applyVolumeFromPointer(event) {
-  props.onVolumeSliderInput({ target: { value: String(getVolumeFromPointer(event)) } })
+function applyVolumeFromPointer(event, { force = false } = {}) {
+  const nextVolume = getVolumeFromPointer(event)
+  if (!force && nextVolume === lastAppliedPointerVolume) return
+  lastAppliedPointerVolume = nextVolume
+  props.onVolumeSliderInput({ target: { value: String(nextVolume) } })
 }
 
 function stopVolumePointerDrag() {
+  volumeSliderRect = null
+  lastAppliedPointerVolume = null
   if (!volumeSliderDragging.value) return
   volumeSliderDragging.value = false
   window.removeEventListener('pointermove', handleWindowVolumePointerMove)
@@ -625,9 +633,11 @@ function handleVolumePointerDown(event) {
   event.preventDefault()
   event.stopPropagation()
   volumeSliderDragging.value = true
+  volumeSliderRect = volumeSliderEl.value?.getBoundingClientRect?.() || null
+  lastAppliedPointerVolume = null
   try { event.currentTarget?.focus?.({ preventScroll: true }) } catch {}
   try { event.currentTarget?.setPointerCapture?.(event.pointerId) } catch {}
-  applyVolumeFromPointer(event)
+  applyVolumeFromPointer(event, { force: true })
   window.addEventListener('pointermove', handleWindowVolumePointerMove, { passive: false })
   window.addEventListener('pointerup', handleWindowVolumePointerUp)
   window.addEventListener('pointercancel', handleWindowVolumePointerUp)
@@ -640,7 +650,7 @@ function handleWindowVolumePointerMove(event) {
 }
 
 function handleWindowVolumePointerUp(event) {
-  if (volumeSliderDragging.value) applyVolumeFromPointer(event)
+  if (volumeSliderDragging.value) applyVolumeFromPointer(event, { force: true })
   stopVolumePointerDrag()
 }
 
@@ -931,6 +941,38 @@ watch(showScrubPreview, (visible) => {
   suspendScrubPreviewLoading()
 })
 
+function cancelPendingTimelineMove() {
+  if (timelineMoveFrame) {
+    cancelAnimationFrame(timelineMoveFrame)
+    timelineMoveFrame = 0
+  }
+  pendingTimelineMoveClientX = null
+}
+
+function writeScrubPreviewDom(x, time, width) {
+  const popover = scrubPreviewPopoverEl.value
+  if (popover) {
+    const roundedWidth = Math.round(width)
+    if (roundedWidth !== lastScrubTimelineWidth) {
+      lastScrubTimelineWidth = roundedWidth
+      popover.style.setProperty('--timeline-width', `${roundedWidth}px`)
+    }
+    const roundedX = Math.round(x * 2) / 2
+    if (roundedX !== lastScrubPreviewX) {
+      lastScrubPreviewX = roundedX
+      popover.style.setProperty('--scrub-preview-x', `${roundedX}px`)
+    }
+  }
+  const timeEl = scrubPreviewTimeEl.value
+  if (timeEl) {
+    const label = props.formatTimecode?.(time) ?? ''
+    if (label !== lastScrubTimeText) {
+      lastScrubTimeText = label
+      timeEl.textContent = label
+    }
+  }
+}
+
 function cacheTimelinePointerRect(timelineNode = timelineEl.value) {
   timelinePointerRect = timelineNode?.getBoundingClientRect?.() || null
   return timelinePointerRect
@@ -943,29 +985,29 @@ function updateScrubPreviewFromPoint(clientX, timelineNode = timelineEl.value) {
   if (!rect.width) return
   const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
   const time = Math.max(0, Math.min(props.duration, ratio * props.duration))
-  scrubPreviewX.value = ratio * rect.width
-  scrubPreviewTime.value = time
-  scrubPreviewVisible.value = true
+  writeScrubPreviewDom(ratio * rect.width, time, rect.width)
+  if (!scrubPreviewVisible.value) scrubPreviewVisible.value = true
   scheduleScrubPreviewSeek(time)
 }
 
 function updateScrubPreviewFromComment(comment) {
   const timelineNode = timelineEl.value
   if (!timelineNode || !comment) return
+  cancelPendingTimelineMove()
   const rect = timelinePointerRect || cacheTimelinePointerRect(timelineNode)
   if (!rect.width) return
   const time = getCommentPreviewTime(comment)
   const ratio = props.duration > 0 ? Math.max(0, Math.min(1, time / props.duration)) : 0
   clearScrubPreviewHideTimer()
   if (canUseScrubPreview.value) ensureScrubPreviewAttached()
-  scrubPreviewX.value = ratio * rect.width
-  scrubPreviewTime.value = time
-  scrubPreviewComment.value = comment
-  scrubPreviewVisible.value = true
+  writeScrubPreviewDom(ratio * rect.width, time, rect.width)
+  if (scrubPreviewComment.value !== comment) scrubPreviewComment.value = comment
+  if (!scrubPreviewVisible.value) scrubPreviewVisible.value = true
   if (canUseScrubPreview.value) scheduleScrubPreviewSeek(time)
 }
 
 function hideScrubPreview({ delay = 0 } = {}) {
+  cancelPendingTimelineMove()
   clearScrubPreviewHideTimer()
   if (!delay) {
     scrubPreviewVisible.value = false
@@ -983,9 +1025,20 @@ function handleTimelineEnter(event) {
   updateScrubPreviewFromPoint(event.clientX)
 }
 
+function flushTimelineHoverMove() {
+  timelineMoveFrame = 0
+  if (pendingTimelineMoveClientX == null) return
+  const clientX = pendingTimelineMoveClientX
+  pendingTimelineMoveClientX = null
+  updateScrubPreviewFromPoint(clientX)
+}
+
 function handleTimelineMove(event) {
-  scrubPreviewComment.value = null
-  updateScrubPreviewFromPoint(event.clientX)
+  if (scrubPreviewComment.value !== null) scrubPreviewComment.value = null
+  pendingTimelineMoveClientX = event.clientX
+  if (!timelineMoveFrame) {
+    timelineMoveFrame = requestAnimationFrame(flushTimelineHoverMove)
+  }
   if (isTimelineDragging.value) {
     props.onMoveTimelinePointer(event, timelineEl.value)
   }
@@ -996,11 +1049,12 @@ function handleCommentMarkerEnter(comment) {
 }
 
 function handleCommentMarkerLeave() {
-  scrubPreviewComment.value = null
+  if (scrubPreviewComment.value !== null) scrubPreviewComment.value = null
 }
 
 function handleTimelineLeave() {
   if (isTimelineDragging.value) return
+  cancelPendingTimelineMove()
   timelinePointerRect = null
   hideScrubPreview()
 }
@@ -1016,6 +1070,7 @@ watch(() => props.streamPreparing, (preparing) => {
 })
 
 onUnmounted(() => {
+  cancelPendingTimelineMove()
   stopVolumePointerDrag()
   clearScrubPreviewHideTimer()
   clearFrameCopyFeedbackTimer()
@@ -1116,30 +1171,31 @@ onUnmounted(() => {
   --scrub-preview-width: 196px;
   --scrub-preview-half: calc(var(--scrub-preview-width) / 2);
   position: absolute;
-  left: clamp(
-    var(--scrub-preview-half),
-    var(--scrub-preview-x, 0px),
-    calc(100% - var(--scrub-preview-half))
-  );
+  left: 0;
   bottom: calc(100% + 14px);
   width: var(--scrub-preview-width);
   pointer-events: none;
   z-index: 12;
   opacity: 0;
   visibility: hidden;
-  transform: translateX(-50%) translateY(6px) scale(0.98);
+  translate: clamp(
+    var(--scrub-preview-half),
+    var(--scrub-preview-x, 0px),
+    max(var(--scrub-preview-half), calc(var(--timeline-width, 196px) - var(--scrub-preview-half)))
+  ) 0;
+  transform: translate3d(-50%, 6px, 0) scale(0.98);
   transform-origin: center bottom;
   transition:
     opacity var(--v-duration-fast) var(--v-ease-emphasized),
     transform var(--v-duration-fast) var(--v-ease-emphasized),
     visibility 0s linear var(--v-duration-fast);
-  will-change: opacity, transform;
+  will-change: opacity, transform, translate;
 }
 
 .scrub-preview-popover.is-visible {
   opacity: 1;
   visibility: visible;
-  transform: translateX(-50%) translateY(0) scale(1);
+  transform: translate3d(-50%, 0, 0) scale(1);
   transition-delay: 0s;
 }
 

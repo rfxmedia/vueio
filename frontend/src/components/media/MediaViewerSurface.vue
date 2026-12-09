@@ -266,6 +266,18 @@ let dragBounds = null
 let pendingDragPoint = null
 let mediaDragFrame = 0
 let mediaResizeFrame = 0
+let wheelFrame = 0
+let wheelMetricsTimer = 0
+let cachedWheelMetrics = null
+let pendingWheelPanX = 0
+let pendingWheelPanY = 0
+let pendingWheelZoomFactor = 1
+let hasPendingWheelZoom = false
+let pendingWheelClientX = 0
+let pendingWheelClientY = 0
+let gestureFrame = 0
+let pendingGestureEvent = null
+let gestureMetrics = null
 let zoomAnimationTimer = 0
 let suppressClickUntil = 0
 let touchPinchState = null
@@ -273,7 +285,10 @@ let touchPanState = null
 let colorPreviewRenderer = null
 let colorPreviewFrameHandle = 0
 let colorPreviewFallbackFrame = 0
+let colorPreviewResizeFrame = 0
 let colorPreviewResizeObserver = null
+let cachedContainerWidth = 0
+let cachedContainerHeight = 0
 
 const colorPreviewActive = computed(() => isVideoColorPreviewActive(props.colorPreviewMode) && !!props.colorPreviewLut)
 
@@ -294,12 +309,30 @@ function setVideoContainerElement(element) {
   props.setVideoContainerRef(element)
   colorPreviewResizeObserver?.disconnect()
   colorPreviewResizeObserver = null
+  cachedContainerWidth = Number(element?.clientWidth || 0)
+  cachedContainerHeight = Number(element?.clientHeight || 0)
+  invalidateInteractionMetrics()
   if (element && typeof ResizeObserver !== 'undefined') {
-    colorPreviewResizeObserver = new ResizeObserver(() => {
+    colorPreviewResizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      const width = Number(entry?.contentRect?.width ?? element.clientWidth ?? 0)
+      const height = Number(entry?.contentRect?.height ?? element.clientHeight ?? 0)
+      if (width > 0) cachedContainerWidth = width
+      if (height > 0) cachedContainerHeight = height
+      invalidateInteractionMetrics()
       scheduleColorPreviewResize()
       scheduleMediaPanClamp()
     })
     colorPreviewResizeObserver.observe(element)
+  }
+}
+
+function invalidateInteractionMetrics() {
+  cachedWheelMetrics = null
+  gestureMetrics = null
+  if (wheelMetricsTimer) {
+    window.clearTimeout(wheelMetricsTimer)
+    wheelMetricsTimer = 0
   }
 }
 
@@ -315,8 +348,10 @@ function cancelColorPreviewFrame() {
     video.cancelVideoFrameCallback(colorPreviewFrameHandle)
   }
   if (colorPreviewFallbackFrame) window.cancelAnimationFrame(colorPreviewFallbackFrame)
+  if (colorPreviewResizeFrame) window.cancelAnimationFrame(colorPreviewResizeFrame)
   colorPreviewFrameHandle = 0
   colorPreviewFallbackFrame = 0
+  colorPreviewResizeFrame = 0
 }
 
 function getColorPreviewRenderSize() {
@@ -332,8 +367,8 @@ function getColorPreviewRenderSize() {
   const container = videoContainerElementRef.value
   const sourceWidth = Math.max(1, Number(video?.videoWidth || 1))
   const sourceHeight = Math.max(1, Number(video?.videoHeight || 1))
-  const containerWidth = Math.max(1, Number(container?.clientWidth || sourceWidth))
-  const containerHeight = Math.max(1, Number(container?.clientHeight || sourceHeight))
+  const containerWidth = Math.max(1, Number(cachedContainerWidth || container?.clientWidth || sourceWidth))
+  const containerHeight = Math.max(1, Number(cachedContainerHeight || container?.clientHeight || sourceHeight))
   const sourceAspect = sourceWidth / sourceHeight
   const displayWidth = sourceAspect >= containerWidth / containerHeight
     ? containerWidth
@@ -402,7 +437,11 @@ function scheduleColorPreviewFrame() {
 
 function scheduleColorPreviewResize() {
   if (props.isViewingImage || !colorPreviewActive.value) return
-  window.requestAnimationFrame(renderColorPreviewFrame)
+  if (colorPreviewResizeFrame) return
+  colorPreviewResizeFrame = window.requestAnimationFrame(() => {
+    colorPreviewResizeFrame = 0
+    renderColorPreviewFrame()
+  })
 }
 
 function handleColorPreviewFailure(error) {
@@ -507,12 +546,30 @@ function clearZoomAnimation() {
   if (isZoomAnimating.value) isZoomAnimating.value = false
 }
 
+function cancelPendingWheelAndGesture() {
+  if (wheelFrame) {
+    window.cancelAnimationFrame(wheelFrame)
+    wheelFrame = 0
+  }
+  if (gestureFrame) {
+    window.cancelAnimationFrame(gestureFrame)
+    gestureFrame = 0
+  }
+  pendingWheelPanX = 0
+  pendingWheelPanY = 0
+  pendingWheelZoomFactor = 1
+  hasPendingWheelZoom = false
+  pendingGestureEvent = null
+  invalidateInteractionMetrics()
+}
+
 function resetMediaTransform({ animate = false } = {}) {
   if (animate && (mediaScale.value > 1.001 || mediaPanX.value !== 0 || mediaPanY.value !== 0)) {
     triggerZoomAnimation()
   } else {
     clearZoomAnimation()
   }
+  cancelPendingWheelAndGesture()
   mediaScale.value = 1
   mediaPanX.value = 0
   mediaPanY.value = 0
@@ -579,29 +636,33 @@ function applyMediaPan(nextX, nextY, nextScale = mediaScale.value, bounds = null
   mediaPanY.value = clamped.y
 }
 
-function getMediaFocusPoint(clientX, clientY) {
-  const shell = mediaShellRef.value
-  if (!shell) return null
-  const rect = shell.getBoundingClientRect()
+function getMediaFocusPoint(clientX, clientY, shellRect = null) {
+  const rect = shellRect || mediaShellRef.value?.getBoundingClientRect?.()
+  if (!rect) return null
   return {
     x: clientX - (rect.left + rect.width / 2),
     y: clientY - (rect.top + rect.height / 2),
   }
 }
 
-function setMediaScaleAtPoint(nextScale, clientX, clientY, { animate = false } = {}) {
+function setMediaScaleAtPoint(
+  nextScale,
+  clientX,
+  clientY,
+  { animate = false, shellRect = null, bounds = null } = {},
+) {
   if (animate) triggerZoomAnimation()
   else clearZoomAnimation()
 
   const clampedScale = clamp(nextScale, 1, MAX_MEDIA_SCALE)
   const previousScale = mediaScale.value
   const focusPoint = clientX != null && clientY != null
-    ? getMediaFocusPoint(clientX, clientY)
+    ? getMediaFocusPoint(clientX, clientY, shellRect)
     : { x: 0, y: 0 }
 
   if (!focusPoint) {
     mediaScale.value = clampedScale
-    applyMediaPan(mediaPanX.value, mediaPanY.value, clampedScale)
+    applyMediaPan(mediaPanX.value, mediaPanY.value, clampedScale, bounds)
     return
   }
 
@@ -611,7 +672,7 @@ function setMediaScaleAtPoint(nextScale, clientX, clientY, { animate = false } =
   const nextPanY = focusPoint.y - (localY * clampedScale)
 
   mediaScale.value = clampedScale
-  applyMediaPan(nextPanX, nextPanY, clampedScale)
+  applyMediaPan(nextPanX, nextPanY, clampedScale, bounds)
 }
 
 function stepMediaZoom(direction) {
@@ -636,6 +697,58 @@ function isLikelyTrackpadPan(event) {
   return event.deltaMode === 0 && Math.abs(event.deltaX) < 48 && Math.abs(event.deltaY) < 48
 }
 
+function ensureWheelMetrics() {
+  if (!cachedWheelMetrics) {
+    const shell = mediaShellRef.value
+    cachedWheelMetrics = {
+      shellRect: shell?.getBoundingClientRect?.() || null,
+      panBounds: readMediaPanBounds(),
+    }
+  }
+  if (wheelMetricsTimer) window.clearTimeout(wheelMetricsTimer)
+  wheelMetricsTimer = window.setTimeout(() => {
+    wheelMetricsTimer = 0
+    cachedWheelMetrics = null
+  }, 200)
+  return cachedWheelMetrics
+}
+
+function flushMediaWheel() {
+  wheelFrame = 0
+  if (!canUseMediaZoom.value) {
+    pendingWheelPanX = 0
+    pendingWheelPanY = 0
+    pendingWheelZoomFactor = 1
+    hasPendingWheelZoom = false
+    return
+  }
+  const metrics = ensureWheelMetrics()
+  if (hasPendingWheelZoom) {
+    const factor = pendingWheelZoomFactor
+    const clientX = pendingWheelClientX
+    const clientY = pendingWheelClientY
+    pendingWheelZoomFactor = 1
+    hasPendingWheelZoom = false
+    setMediaScaleAtPoint(mediaScale.value * factor, clientX, clientY, {
+      shellRect: metrics.shellRect,
+      bounds: metrics.panBounds,
+    })
+  }
+  if (pendingWheelPanX !== 0 || pendingWheelPanY !== 0) {
+    const dx = pendingWheelPanX
+    const dy = pendingWheelPanY
+    pendingWheelPanX = 0
+    pendingWheelPanY = 0
+    clearZoomAnimation()
+    applyMediaPan(mediaPanX.value + dx, mediaPanY.value + dy, mediaScale.value, metrics.panBounds)
+  }
+}
+
+function scheduleMediaWheelFlush() {
+  if (wheelFrame) return
+  wheelFrame = window.requestAnimationFrame(flushMediaWheel)
+}
+
 function handleMediaWheel(event) {
   if (!canUseMediaZoom.value) return
 
@@ -647,10 +760,11 @@ function handleMediaWheel(event) {
   const trackpadLike = isLikelyTrackpadPan(event)
 
   if (!modifierZoom && trackpadLike) {
-    if (mediaScale.value <= 1.001) return
+    if (mediaScale.value <= 1.001 && !hasPendingWheelZoom) return
     event.preventDefault()
-    clearZoomAnimation()
-    applyMediaPan(mediaPanX.value - event.deltaX, mediaPanY.value - event.deltaY)
+    pendingWheelPanX -= event.deltaX
+    pendingWheelPanY -= event.deltaY
+    scheduleMediaWheelFlush()
     return
   }
 
@@ -659,7 +773,11 @@ function handleMediaWheel(event) {
   const normalizedDelta = event.deltaMode === 1 ? rawDelta * 24 : rawDelta
   const sensitivity = modifierZoom ? 0.01 : 0.002
   const zoomFactor = Math.exp(-normalizedDelta * sensitivity)
-  setMediaScaleAtPoint(mediaScale.value * zoomFactor, event.clientX, event.clientY)
+  pendingWheelZoomFactor *= zoomFactor
+  pendingWheelClientX = event.clientX
+  pendingWheelClientY = event.clientY
+  hasPendingWheelZoom = true
+  scheduleMediaWheelFlush()
 }
 
 function handleMediaDoubleClick(event) {
@@ -769,7 +887,8 @@ function handleMediaTouchStart(event) {
     event.preventDefault()
     clearZoomAnimation()
     const pair = readTouchPair(event.touches)
-    const focus = getMediaFocusPoint(pair.midX, pair.midY) || { x: 0, y: 0 }
+    const shellRect = mediaShellRef.value?.getBoundingClientRect?.() || null
+    const focus = getMediaFocusPoint(pair.midX, pair.midY, shellRect) || { x: 0, y: 0 }
     touchPanState = null
     touchPinchState = {
       startDistance: Math.max(1, pair.distance),
@@ -777,6 +896,7 @@ function handleMediaTouchStart(event) {
       localX: (focus.x - mediaPanX.value) / mediaScale.value,
       localY: (focus.y - mediaPanY.value) / mediaScale.value,
       bounds: readMediaPanBounds(),
+      shellRect,
     }
     isMediaDragging.value = true
     return
@@ -805,7 +925,7 @@ function handleMediaTouchMove(event) {
       1,
       MAX_MEDIA_SCALE,
     )
-    const focus = getMediaFocusPoint(pair.midX, pair.midY) || { x: 0, y: 0 }
+    const focus = getMediaFocusPoint(pair.midX, pair.midY, touchPinchState.shellRect) || { x: 0, y: 0 }
     mediaScale.value = nextScale
     applyMediaPan(
       focus.x - (touchPinchState.localX * nextScale),
@@ -866,22 +986,53 @@ function handleMediaGestureStart(event) {
   isNativeGestureActive = true
   clearZoomAnimation()
   gestureScaleOrigin = mediaScale.value
+  gestureMetrics = {
+    shellRect: mediaShellRef.value?.getBoundingClientRect?.() || null,
+    panBounds: readMediaPanBounds(),
+  }
+}
+
+function flushMediaGesture() {
+  gestureFrame = 0
+  const pending = pendingGestureEvent
+  pendingGestureEvent = null
+  if (!pending || !canUseMediaZoom.value) return
+  const metrics = gestureMetrics || {
+    shellRect: mediaShellRef.value?.getBoundingClientRect?.() || null,
+    panBounds: readMediaPanBounds(),
+  }
+  const rect = metrics.shellRect
+  if (!rect) return
+  const clientX = Number(pending.clientX || rect.left + rect.width / 2)
+  const clientY = Number(pending.clientY || rect.top + rect.height / 2)
+  setMediaScaleAtPoint(gestureScaleOrigin * Number(pending.scale || 1), clientX, clientY, {
+    shellRect: rect,
+    bounds: metrics.panBounds,
+  })
 }
 
 function handleMediaGestureChange(event) {
   if (!canUseMediaZoom.value) return
   event.preventDefault()
-  const shell = mediaShellRef.value
-  if (!shell) return
-  const rect = shell.getBoundingClientRect()
-  const clientX = Number(event.clientX || rect.left + rect.width / 2)
-  const clientY = Number(event.clientY || rect.top + rect.height / 2)
-  setMediaScaleAtPoint(gestureScaleOrigin * Number(event.scale || 1), clientX, clientY)
+  pendingGestureEvent = {
+    scale: event.scale,
+    clientX: event.clientX,
+    clientY: event.clientY,
+  }
+  if (!gestureFrame) {
+    gestureFrame = window.requestAnimationFrame(flushMediaGesture)
+  }
 }
 
 function handleMediaGestureEnd() {
+  if (gestureFrame) {
+    window.cancelAnimationFrame(gestureFrame)
+    gestureFrame = 0
+  }
+  flushMediaGesture()
   isNativeGestureActive = false
   gestureScaleOrigin = mediaScale.value
+  gestureMetrics = null
 }
 
 function isEditableKeyTarget(target) {
@@ -921,6 +1072,7 @@ function clampMediaPanToBounds() {
 }
 
 function scheduleMediaPanClamp() {
+  invalidateInteractionMetrics()
   if (mediaResizeFrame) return
   mediaResizeFrame = window.requestAnimationFrame(() => {
     mediaResizeFrame = 0
@@ -969,6 +1121,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  cancelPendingWheelAndGesture()
   stopMediaDrag()
   clearZoomAnimation()
   cancelColorPreviewFrame()

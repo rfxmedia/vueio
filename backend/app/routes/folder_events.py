@@ -101,7 +101,14 @@ def _project_bindings(db, project, paths: tuple[str, ...], user=None, access_rol
     return tuple(dict.fromkeys(bindings))
 
 
-def _resolve_bindings(paths: tuple[str, ...], project_id: str | None, share_id: str | None, session: str | None) -> tuple[str, tuple[FolderBinding, ...]]:
+def _resolve_bindings(
+    paths: tuple[str, ...],
+    project_id: str | None,
+    share_id: str | None,
+    session: str | None,
+    *,
+    touch_session: bool = True,
+) -> tuple[str, tuple[FolderBinding, ...]]:
     with SessionLocal() as db:
         if share_id:
             share = validate_share(share_id, None, db, ['folder', 'project-folder', 'project', 'page'], track_access=False)
@@ -118,7 +125,7 @@ def _resolve_bindings(paths: tuple[str, ...], project_id: str | None, share_id: 
                 bindings.append(_binding(get_safe_path(path), settings.MEDIA_ROOT, requested_path))
             return f'share:{share.id}', tuple(bindings)
 
-        user = get_user_from_session(session, allow_agent_fallback=False)
+        user = get_user_from_session(session, allow_agent_fallback=False, touch=touch_session, db=db)
         if not user:
             raise HTTPException(status_code=401, detail='Not authenticated')
         if project_id:
@@ -182,7 +189,14 @@ async def folder_event_stream(
                 changed = subscription.take_changes()
                 if changed or time.monotonic() - checked_at >= 30:
                     try:
-                        _owner, current = await run_in_threadpool(_resolve_bindings, paths, project_id, share_id, vueio_session)
+                        _owner, current = await run_in_threadpool(
+                            _resolve_bindings,
+                            paths,
+                            project_id,
+                            share_id,
+                            vueio_session,
+                            touch_session=False,
+                        )
                         if folder_events.update(subscription, current):
                             changed = list(paths)
                         checked_at = time.monotonic()

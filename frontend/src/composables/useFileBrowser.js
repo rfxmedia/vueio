@@ -7,7 +7,13 @@ import { useBrowserRenderWindow } from './useBrowserRenderWindow'
 import { useFileBrowserViewState } from './useFileBrowserViewState'
 import { useShareAccess } from './useShareAccess'
 import { useFolderChanges } from './useFolderChanges'
-import { requestWorkspacePayload, workspaceCacheKey } from '../lib/workspacePayloadCache'
+import {
+  isWorkspacePayloadFresh,
+  readWorkspacePayload,
+  requestWorkspacePayload,
+  workspaceCacheKey,
+  writeWorkspacePayload,
+} from '../lib/workspacePayloadCache'
 import { buildCommentBatchTarget, chunkCommentTargets } from '../lib/commentTargets'
 import { formatCountLabel, getParentBrowserPath, openBrowserMediaItem } from '../lib/browserSurface'
 import { isFileBrowserEntry } from '../utils/fileBrowserItems'
@@ -144,11 +150,45 @@ export function useFileBrowser(ctx) {
     return ctx.shareMode.value ? `share:${ctx.pendingShareId.value}` : `user:${ctx.currentUser?.value?.id || ''}`
   }
 
+  function applyFilesListing(result, path, scope, { background = false } = {}) {
+    if (!background) resetRenderLimit()
+    files.value = (result.items || result.entries || []).filter(isFileBrowserEntry)
+    breadcrumbs.value = result.breadcrumbs || []
+    folderNetworkPath.value = result.network_path || null
+    currentPath.value = path
+    loadedScope.value = scope
+    filesError.value = ''
+    if (ctx.shareMode.value) {
+      ctx.shareAllowUpload.value = result._share_allow_upload || false
+    }
+    if (!background) {
+      commentCounts.value = {}
+      ctx.loading.value = false
+    }
+  }
+
   async function loadFiles(path = '', options = {}) {
     if (options.signal?.aborted) return
     const loadToken = ++filesLoadToken
     const expectedShareId = ctx.shareMode.value ? ctx.pendingShareId.value : null
     const scope = fileScope()
+    const userId = ctx.currentUser?.value?.id || ''
+    const cacheEnabled = !ctx.shareMode.value && Boolean(userId)
+    const cacheKey = workspaceCacheKey('files', userId || 'session', path)
+
+    if (cacheEnabled && !options.force && !options.background) {
+      const cached = readWorkspacePayload(cacheKey)
+      if (cached) {
+        applyFilesListing(cached, path, scope, { background: false })
+        void loadCommentCounts(visibleFiles.value, null, loadToken)
+        if (isWorkspacePayloadFresh(cacheKey)) {
+          return
+        }
+        void loadFiles(path, { background: true, force: true, signal: options.signal })
+        return
+      }
+    }
+
     let commentCountsStarted = false
     let requestController = null
     const abort = () => requestController?.abort()
@@ -178,14 +218,19 @@ export function useFileBrowser(ctx) {
           { path, include_counts: true, ...(shareId ? { share_id: shareId } : {}) },
           shareId ? getShareCredential(shareId) : {},
         )
-        // Navigation and the open folder use the same listing. Neither consumer
-        // cancels the shared request; switchContext ignores obsolete replies.
         const response = shareId
           ? await api.get(`/api/files${query}`, { signal })
           : await requestWorkspacePayload(
-              workspaceCacheKey('files', ctx.currentUser?.value?.id || 'session', path),
-              () => api.get(`/api/files${query}`),
+              cacheKey,
+              async () => {
+                const res = await api.get(`/api/files${query}`, { signal })
+                if (cacheEnabled) writeWorkspacePayload(cacheKey, res.data)
+                return res
+              },
             )
+        if (!shareId && cacheEnabled && response?.data) {
+          writeWorkspacePayload(cacheKey, response.data)
+        }
         return {
           ...response.data,
           entries: response.data?.items || [],
@@ -199,20 +244,7 @@ export function useFileBrowser(ctx) {
       if (expectedShareId && ctx.pendingShareId.value !== expectedShareId) return
       if (scope !== fileScope() || options.signal?.aborted) return
 
-      if (!options.background) resetRenderLimit()
-      files.value = (result.items || result.entries || []).filter(isFileBrowserEntry)
-      breadcrumbs.value = result.breadcrumbs || []
-      folderNetworkPath.value = result.network_path || null
-      currentPath.value = path
-      loadedScope.value = scope
-      filesError.value = ''
-      if (ctx.shareMode.value) {
-        ctx.shareAllowUpload.value = result._share_allow_upload || false
-      }
-      if (!options.background) {
-        commentCounts.value = {}
-        ctx.loading.value = false
-      }
+      applyFilesListing(result, path, scope, { background: options.background })
       commentCountsStarted = true
       void loadCommentCounts(visibleFiles.value, browserSession.getAbortController?.(), loadToken)
     } catch (e) {
@@ -241,7 +273,7 @@ export function useFileBrowser(ctx) {
       authRevision: ctx.shareMode.value ? ctx.shareAccessToken?.value : '',
       paths: [currentPath.value],
     }
-  }, (_paths, { signal }) => loadFiles(currentPath.value, { background: true, signal }))
+  }, (_paths, { signal }) => loadFiles(currentPath.value, { background: true, force: true, signal }))
 
   async function loadSharedContent(shareId, type, password = null, subPath = '') {
     const loadToken = ++shareLoadToken

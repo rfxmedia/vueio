@@ -1,6 +1,6 @@
 import { ref, reactive, computed, onMounted, onScopeDispose, watch } from 'vue'
 import api, { getApiErrorMessage } from '../lib/api'
-import { MODEL_EXTENSIONS, normalizeMediaEntity } from '../lib/mediaEntity'
+import { getCanonicalMediaRefs, MODEL_EXTENSIONS, normalizeMediaEntity } from '../lib/mediaEntity'
 import { normalizeProjectContentItems } from '../lib/projectContentItems'
 import { notify } from '../utils/toasts'
 import { formatVersionLabel } from '../utils/versionLabels'
@@ -14,6 +14,8 @@ const TRACKER_IMPORT_MEDIA_EXTS = new Set([
 ])
 
 const PROJECT_PICKER_MODES = new Set(['shot-import', 'shot', 'bulk-version-update', 'comment-reference', 'extra-file'])
+const PICKER_MEDIA_INFO_BATCH_SIZE = 16
+const PICKER_MEDIA_INFO_BATCH_DELAY_MS = 40
 
 function isTrackerImportMediaItem(item) {
   if (!item) return false
@@ -64,6 +66,7 @@ export function useFilePickerModal({
   const pendingPickerMediaInfoPaths = new Set()
   let versionPickerCurrentInfoToken = 0
   let pickerMediaInfoQueueRunning = false
+  let pickerMediaInfoFlushTimer = null
   const loadedPickerFolder = ref(null)
   let pickerLoadToken = 0
   let pickerLoadController = null
@@ -237,6 +240,10 @@ export function useFilePickerModal({
     pickerLoadController?.abort()
     pickerLoadController = null
     loadedPickerFolder.value = null
+    if (pickerMediaInfoFlushTimer !== null) {
+      window.clearTimeout(pickerMediaInfoFlushTimer)
+      pickerMediaInfoFlushTimer = null
+    }
     pendingPickerMediaInfoPaths.clear()
   }
 
@@ -379,17 +386,29 @@ export function useFilePickerModal({
     if (pickerMediaInfoQueueRunning) return
     pickerMediaInfoQueueRunning = true
     try {
-      // Duration probes can invoke ffprobe, so enrich only one visible row at
-      // a time. Cached results still return immediately from the backend.
       while (showFilePicker.value && pendingPickerMediaInfoPaths.size) {
-        const path = pendingPickerMediaInfoPaths.values().next().value
-        pendingPickerMediaInfoPaths.delete(path)
-        await fetchBatchMediaInfo([path])
+        const batch = []
+        for (const path of pendingPickerMediaInfoPaths) {
+          batch.push(path)
+          pendingPickerMediaInfoPaths.delete(path)
+          if (batch.length >= PICKER_MEDIA_INFO_BATCH_SIZE) break
+        }
+        if (batch.length) await fetchBatchMediaInfo(batch)
       }
     } finally {
       pickerMediaInfoQueueRunning = false
       if (showFilePicker.value && pendingPickerMediaInfoPaths.size) void drainPickerMediaInfoQueue()
     }
+  }
+
+  function schedulePickerMediaInfoDrain() {
+    if (pickerMediaInfoQueueRunning || pickerMediaInfoFlushTimer !== null) return
+    pickerMediaInfoFlushTimer = window.setTimeout(() => {
+      pickerMediaInfoFlushTimer = null
+      if (showFilePicker.value && pendingPickerMediaInfoPaths.size) {
+        void drainPickerMediaInfoQueue()
+      }
+    }, PICKER_MEDIA_INFO_BATCH_DELAY_MS)
   }
 
   function requestPickerItemMediaInfo(item) {
@@ -398,7 +417,7 @@ export function useFilePickerModal({
     const cached = path ? mediaQuickInfo[path] : null
     if (!path || cached?._loaded || cached?._loading || pendingPickerMediaInfoPaths.has(path)) return
     pendingPickerMediaInfoPaths.add(path)
-    void drainPickerMediaInfoQueue()
+    schedulePickerMediaInfoDrain()
   }
 
   async function fetchDetailedMediaInfo(mediaInput) {
@@ -407,15 +426,27 @@ export function useFilePickerModal({
     if (media?.is_model) return media
     if (!path) return null
     const quick = getQuickMediaInfo(path)
+    const projectId = currentProject.value?.id || ''
 
-    if (shouldUseProjectScopedPickerMediaInfo()) {
-      const { data } = await api.post(`/api/horizons/projects/${currentProject.value.id}/media-info/batch`, { paths: [path] })
+    if (projectId) {
+      const { shotVersionId, mediaAssetId } = getCanonicalMediaRefs(media)
+      if (shotVersionId) {
+        const { data } = await api.get(`/api/horizons/projects/${encodeURIComponent(projectId)}/shot-versions/${encodeURIComponent(shotVersionId)}/file-info`)
+        return { ...(quick || {}), ...(data || {}) }
+      }
+      if (mediaAssetId) {
+        const { data } = await api.get(`/api/horizons/projects/${encodeURIComponent(projectId)}/media-assets/${encodeURIComponent(mediaAssetId)}/file-info`)
+        return { ...(quick || {}), ...(data || {}) }
+      }
+      if (shouldUseProjectScopedPickerMediaInfo()) {
+        const { data } = await api.post(`/api/horizons/projects/${encodeURIComponent(projectId)}/media-info/batch`, { paths: [path] })
+        return { ...(quick || {}), ...(data.items?.[0] || {}) }
+      }
+      const { data } = await api.post('/api/media-info/batch', {
+        paths: [path],
+        project_id: projectId,
+      })
       return { ...(quick || {}), ...(data.items?.[0] || {}) }
-    }
-
-    if (currentProject.value?.id) {
-      const { data } = await api.get(`/api/projects/${currentProject.value.id}/file-info`, { params: { path } })
-      return { ...(quick || {}), ...(data || {}) }
     }
 
     const { data } = await api.get('/api/video-info', { params: { path } })

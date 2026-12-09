@@ -12,7 +12,8 @@ COPY nginx.conf nginx-api-proxy.conf ./
 RUN mkdir -p public && \
     node ./scripts/generate-third-party-notices.mjs ./public/THIRD_PARTY_NOTICES.txt && \
     chmod 0444 nginx.conf nginx-api-proxy.conf && \
-    npm run build
+    npm run build && \
+    find dist/assets dist/index.html dist/THIRD_PARTY_NOTICES.txt -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.css' -o -name '*.wasm' -o -name '*.svg' -o -name '*.html' -o -name '*.txt' \) -size +1024c -exec sh -c 'for f in "$@"; do gzip -9 -c "$f" > "$f.gz"; done' _ {} +
 
 FROM nginxinc/nginx-unprivileged:1.31.3-alpine3.24@sha256:f972e5322b9797dc2a6b830030094426437b1ae7032e4644496395336ac6fdac
 USER root

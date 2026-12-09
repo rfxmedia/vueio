@@ -57,18 +57,6 @@ def list_visible_horizon_shots(db: Session, project_id: str, *, tracker_id: str 
                                       access_role=access_role, include_archived=include_archived).order_by(HorizonShot.created_at.asc()).all()
 
 
-def get_horizon_shot(db: Session, project_id: str, shot_id: str) -> HorizonShot:
-    shot = (
-        db.query(HorizonShot)
-        .filter(HorizonShot.id == shot_id)
-        .filter(HorizonShot.project_id == project_id)
-        .first()
-    )
-    if not shot:
-        raise HTTPException(status_code=404, detail='Horizons shot not found')
-    return shot
-
-
 def get_horizon_shot_by_ref(db: Session, project_id: str, shot_ref: str, *, tracker_id: str | None = None) -> HorizonShot:
     normalized_ref = (shot_ref or '').strip()
     if not normalized_ref:
@@ -160,34 +148,6 @@ def set_horizon_shot_assignees(
     }
 
 
-def create_horizon_shot(
-    db: Session,
-    *,
-    project_id: str,
-    tracker_id: str,
-    shot_code: str,
-    description: str | None = None,
-    status: str | None = None,
-    category: str | None = None,
-    assignee_user_id: str | None = None,
-    assignee_user_ids: list[str | None] | None = None,
-) -> HorizonShot:
-    shot = _create_horizon_shot_no_commit(
-        db,
-        project_id=project_id,
-        tracker_id=tracker_id,
-        shot_code=shot_code,
-        description=description,
-        status=status,
-        category=category,
-        assignee_user_id=assignee_user_id,
-        assignee_user_ids=assignee_user_ids,
-    )
-    db.commit()
-    db.refresh(shot)
-    return shot
-
-
 def _create_horizon_shot_no_commit(
     db: Session,
     *,
@@ -235,36 +195,6 @@ def _create_horizon_shot_no_commit(
     db.add(shot)
     db.flush()
     set_horizon_shot_assignees(db, shot, assignment_ids)
-    return shot
-
-
-def update_horizon_shot(
-    db: Session,
-    project_id: str,
-    shot_ref: str,
-    *,
-    shot_code: str | None = None,
-    description: str | None = None,
-    status: str | None = None,
-    category: str | None = None,
-    assignee_user_id: str | None = None,
-    assignee_user_ids: list[str | None] | None = None,
-    fields_set: set[str] | None = None,
-) -> HorizonShot:
-    shot = _update_horizon_shot_no_commit(
-        db,
-        project_id,
-        shot_ref,
-        shot_code=shot_code,
-        description=description,
-        status=status,
-        category=category,
-        assignee_user_id=assignee_user_id,
-        assignee_user_ids=assignee_user_ids,
-        fields_set=fields_set,
-    )
-    db.commit()
-    db.refresh(shot)
     return shot
 
 
@@ -331,21 +261,6 @@ def list_horizon_shot_versions(db: Session, project_id: str, shot_id: str) -> li
     )
 
 
-def create_horizon_shot_version(db: Session, *, project_id: str, shot_id: str, label: str, media_asset_id: str | None = None, notes: str | None = None, created_by: str | None = None) -> HorizonShotVersion:
-    version = _create_horizon_shot_version_no_commit(
-        db,
-        project_id=project_id,
-        shot_id=shot_id,
-        label=label,
-        media_asset_id=media_asset_id,
-        notes=notes,
-        created_by=created_by,
-    )
-    db.commit()
-    db.refresh(version)
-    return version
-
-
 def _create_horizon_shot_version_no_commit(db: Session, *, project_id: str, shot_id: str, label: str, media_asset_id: str | None = None, notes: str | None = None, created_by: str | None = None) -> HorizonShotVersion:
     require_horizon_project_writable(db, project_id)
     shot = get_horizon_shot_by_ref(db, project_id, shot_id)
@@ -404,30 +319,6 @@ def _create_horizon_shot_version_no_commit(db: Session, *, project_id: str, shot
     db.flush()
     if version_is_published(version):
         set_version_share_state(db, version, 'published', now=now)
-    return version
-
-
-def update_horizon_shot_version(
-    db: Session,
-    project_id: str,
-    shot_ref: str,
-    version_id: str,
-    *,
-    media_asset_id: str | None = None,
-    notes: str | None = None,
-    fields_set: set[str] | None = None,
-) -> HorizonShotVersion:
-    version = _update_horizon_shot_version_no_commit(
-        db,
-        project_id,
-        shot_ref,
-        version_id,
-        media_asset_id=media_asset_id,
-        notes=notes,
-        fields_set=fields_set,
-    )
-    db.commit()
-    db.refresh(version)
     return version
 
 

@@ -14,10 +14,10 @@
 <script setup>
 import { defineAsyncComponent } from 'vue'
 import ProjectHeaderBar from './ProjectHeaderBar.vue'
-import ProjectFolderView from './ProjectFolderView.vue'
-import ProjectPageView from './ProjectPageView.vue'
 import { useProjectTrackerSelectionStore } from '../ownership/projectTrackerSelection'
 
+const ProjectFolderView = defineAsyncComponent(() => import('./ProjectFolderView.vue'))
+const ProjectPageView = defineAsyncComponent(() => import('./ProjectPageView.vue'))
 const ProjectSandboxView = defineAsyncComponent(() => import('./ProjectSandboxView.vue'))
 const { currentTracker, currentPage } = useProjectTrackerSelectionStore()
 </script>

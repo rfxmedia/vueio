@@ -14,14 +14,15 @@ from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session, defer
 
 from app.config import get_settings
 from app.models import Comment, HorizonPage, HorizonProject, HorizonShotVersion, HorizonTracker, MediaAsset
-from app.services.file_access import require_file_browser_read_access
+from app.services.file_access import require_user_file_browser_read_access
 from app.services.horizons_fresh import (
     can_access_horizon_media_asset_id,
     can_access_horizon_shot_version_id,
@@ -222,12 +223,19 @@ def _load_horizon_shot_version(db: Session, project_id: str, shot_version_id: st
     return version
 
 
-def _asset_matches_comment_path(asset: MediaAsset, project_id: str | None, path: str) -> bool:
+def _asset_matches_comment_path(
+    asset: MediaAsset,
+    project_id: str | None,
+    path: str,
+    *,
+    project_links: list[dict] | None = None,
+) -> bool:
     normalized_path = _normalize_comment_path(path)
     asset_path = _normalize_comment_path(asset.file_path)
     if not project_id or asset.storage_scope != 'media_root':
         return asset_path == normalized_path
-    virtual_paths = linked_virtual_paths_for_source(load_project_links(project_id).get('links', []), asset.file_path)
+    links = project_links if project_links is not None else load_project_links(project_id).get('links', [])
+    virtual_paths = linked_virtual_paths_for_source(links, asset.file_path)
     return normalized_path in virtual_paths
 
 
@@ -453,11 +461,24 @@ def require_comment_access(
     else:
         if not user:
             raise HTTPException(status_code=401, detail='Authentication required')
-        require_file_browser_read_access(vueio_session, normalized_path)
+        require_user_file_browser_read_access(user, normalized_path)
     return user, share, effective_project_id
 
 
-def serialize_comment(comment: Comment, *, include_references: bool = True, include_annotations: bool = True) -> dict:
+def comment_annotation_url(comment_id: int, share_id: str | None = None) -> str:
+    base = f'/api/comments/{comment_id}/annotation.png'
+    if share_id:
+        return f'{base}?share_id={quote(str(share_id), safe="")}'
+    return base
+
+
+def serialize_comment(
+    comment: Comment,
+    *,
+    include_references: bool = True,
+    include_annotations: bool = True,
+    share_id: str | None = None,
+) -> dict:
     attachments_data = comment.attachments_data
     if attachments_data and not include_references:
         attachments = [
@@ -465,6 +486,12 @@ def serialize_comment(comment: Comment, *, include_references: bool = True, incl
             if item.get('attachment_type') != 'reference'
         ]
         attachments_data = json.dumps(attachments) if attachments else None
+    if include_annotations:
+        annotation_data = comment.annotation_data
+        has_annotation = bool(annotation_data)
+    else:
+        annotation_data = None
+        has_annotation = bool(getattr(comment, '_has_annotation', False))
     return {
         'id': comment.id,
         'project_id': comment.project_id,
@@ -481,19 +508,47 @@ def serialize_comment(comment: Comment, *, include_references: bool = True, incl
         'resolved': comment.resolved,
         'created_at': comment.created_at,
         'edited_at': comment.edited_at,
-        'annotation_data': comment.annotation_data if include_annotations else None,
+        'annotation_data': annotation_data,
+        'has_annotation': has_annotation,
+        'annotation_url': comment_annotation_url(comment.id, share_id) if has_annotation else None,
         'annotation_target': comment.annotation_target,
         'attachments_data': attachments_data,
     }
 
 
-def serialize_comment_thread(comment: Comment, replies: list[Comment] | None = None, *, include_references: bool = True) -> dict:
-    payload = serialize_comment(comment, include_references=include_references)
-    payload['replies'] = [serialize_comment(reply, include_references=include_references) for reply in (replies or [])]
+def serialize_comment_thread(
+    comment: Comment,
+    replies: list[Comment] | None = None,
+    *,
+    include_references: bool = True,
+    include_annotations: bool = True,
+    share_id: str | None = None,
+) -> dict:
+    payload = serialize_comment(
+        comment,
+        include_references=include_references,
+        include_annotations=include_annotations,
+        share_id=share_id,
+    )
+    payload['replies'] = [
+        serialize_comment(
+            reply,
+            include_references=include_references,
+            include_annotations=include_annotations,
+            share_id=share_id,
+        )
+        for reply in (replies or [])
+    ]
     return payload
 
 
-def serialize_comment_threads(comments: list[Comment], *, include_references: bool = True) -> list[dict]:
+def serialize_comment_threads(
+    comments: list[Comment],
+    *,
+    include_references: bool = True,
+    include_annotations: bool = True,
+    share_id: str | None = None,
+) -> list[dict]:
     roots: list[Comment] = []
     replies_by_root: dict[int, list[Comment]] = {}
     known_ids = {comment.id for comment in comments}
@@ -510,7 +565,13 @@ def serialize_comment_threads(comments: list[Comment], *, include_references: bo
         replies.sort(key=lambda comment: (comment.created_at or 0, comment.id))
 
     return [
-        serialize_comment_thread(comment, replies_by_root.get(comment.id, []), include_references=include_references)
+        serialize_comment_thread(
+            comment,
+            replies_by_root.get(comment.id, []),
+            include_references=include_references,
+            include_annotations=include_annotations,
+            share_id=share_id,
+        )
         for comment in roots
     ]
 
@@ -1070,28 +1131,232 @@ def backfill_horizons_comment_targets(comments: list[Comment], target: CommentTa
         db.commit()
 
 
+def build_comment_targets_in_filter(targets: list[CommentTargetIdentity]):
+    version_ids = sorted({target.horizons_shot_version_id for target in targets if target.horizons_shot_version_id})
+    asset_ids = sorted({
+        target.horizons_media_asset_id
+        for target in targets
+        if not target.horizons_shot_version_id and target.horizons_media_asset_id
+    })
+    paths = sorted({
+        target.path
+        for target in targets
+        if not target.horizons_shot_version_id and not target.horizons_media_asset_id
+    })
+    clauses = []
+    if version_ids:
+        clauses.append(Comment.horizons_shot_version_id.in_(version_ids))
+    if asset_ids:
+        clauses.append(and_(
+            Comment.horizons_media_asset_id.in_(asset_ids),
+            Comment.horizons_shot_version_id.is_(None),
+        ))
+    if paths:
+        clauses.append(Comment.file_path.in_(paths))
+    return or_(*clauses)
+
+
 def resolve_comment_targets(
     target_inputs: list[dict],
     db: Session,
     *,
     project_id: str | None = None,
 ) -> list[CommentTargetIdentity]:
-    targets: list[CommentTargetIdentity] = []
+    normalized_inputs: list[tuple[str, CommentTargetRefs]] = []
     for target_input in target_inputs:
         path = _normalize_comment_path(target_input.get('path'))
         if not path:
             continue
         refs = target_input.get('refs') or CommentTargetRefs()
-        targets.append(
-            resolve_comment_target_identity(
-                db,
-                path=path,
-                project_id=project_id,
-                horizons_media_asset_id=refs.horizons_media_asset_id,
-                horizons_shot_version_id=refs.horizons_shot_version_id,
+        normalized_inputs.append((path, refs))
+    if not normalized_inputs:
+        return []
+
+    asset_only_ids = sorted({
+        refs.horizons_media_asset_id
+        for _path, refs in normalized_inputs
+        if refs.horizons_media_asset_id and not refs.horizons_shot_version_id
+    })
+    assets_by_id: dict[str, MediaAsset] = {}
+    if asset_only_ids:
+        for asset in db.query(MediaAsset).filter(MediaAsset.id.in_(asset_only_ids)).all():
+            assets_by_id[asset.id] = asset
+
+    needs_horizons_check = any(
+        not (refs.horizons_media_asset_id and not refs.horizons_shot_version_id)
+        for _path, refs in normalized_inputs
+    )
+    is_horizons = bool(project_id and needs_horizons_check and _is_horizons_project(db, project_id))
+
+    versions_by_id: dict[str, HorizonShotVersion] = {}
+    horizons_assets_by_id: dict[str, MediaAsset] = {}
+    horizons_assets_by_path: dict[str, MediaAsset] = {}
+    if is_horizons:
+        version_ids = sorted({
+            refs.horizons_shot_version_id
+            for _path, refs in normalized_inputs
+            if refs.horizons_shot_version_id
+        })
+        if version_ids:
+            for version in (
+                db.query(HorizonShotVersion)
+                .filter(HorizonShotVersion.project_id == project_id)
+                .filter(HorizonShotVersion.id.in_(version_ids))
+                .all()
+            ):
+                versions_by_id[version.id] = version
+
+        needed_project_asset_ids = sorted({
+            asset_id
+            for asset_id in (
+                *(version.media_asset_id for version in versions_by_id.values() if version.media_asset_id),
+                *(
+                    refs.horizons_media_asset_id
+                    for _path, refs in normalized_inputs
+                    if refs.horizons_shot_version_id and refs.horizons_media_asset_id
+                ),
             )
-        )
+            if asset_id
+        })
+        if needed_project_asset_ids:
+            for asset in (
+                db.query(MediaAsset)
+                .filter(MediaAsset.project_id == project_id)
+                .filter(MediaAsset.id.in_(needed_project_asset_ids))
+                .all()
+            ):
+                horizons_assets_by_id[asset.id] = asset
+
+        path_only_paths = sorted({
+            path
+            for path, refs in normalized_inputs
+            if not refs.horizons_shot_version_id and not refs.horizons_media_asset_id
+        })
+        if path_only_paths:
+            from app.services.media_assets import is_generated_media_scope
+
+            for asset in (
+                db.query(MediaAsset)
+                .filter(MediaAsset.project_id == project_id)
+                .filter(MediaAsset.file_path.in_(path_only_paths))
+                .filter(MediaAsset.unavailable_at.is_(None))
+                .order_by(MediaAsset.updated_at.desc())
+                .all()
+            ):
+                if is_generated_media_scope(asset.storage_scope):
+                    continue
+                horizons_assets_by_path.setdefault(asset.file_path, asset)
+
+    project_links: list[dict] | None = None
+    targets: list[CommentTargetIdentity] = []
+    for normalized_path, refs in normalized_inputs:
+        if refs.horizons_media_asset_id and not refs.horizons_shot_version_id:
+            asset = assets_by_id.get(refs.horizons_media_asset_id)
+            if asset is None:
+                raise HTTPException(status_code=404, detail='Media asset not found')
+            if project_id and asset.project_id != project_id:
+                raise HTTPException(status_code=404, detail='Media asset not found')
+            if not project_id and asset.project_id != '__media_root__':
+                raise HTTPException(status_code=404, detail='Media asset not found')
+            if project_id and asset.storage_scope == 'media_root' and project_links is None:
+                project_links = load_project_links(project_id).get('links', [])
+            if not _asset_matches_comment_path(asset, project_id, normalized_path, project_links=project_links):
+                raise HTTPException(status_code=409, detail='Media asset does not match comment path')
+            targets.append(CommentTargetIdentity(
+                path=normalized_path,
+                project_id=project_id,
+                horizons_media_asset_id=asset.id,
+            ))
+            continue
+
+        if not is_horizons:
+            targets.append(CommentTargetIdentity(path=normalized_path, project_id=project_id))
+            continue
+
+        if refs.horizons_shot_version_id:
+            version = versions_by_id.get(refs.horizons_shot_version_id)
+            if version is None:
+                raise HTTPException(status_code=404, detail='Horizons shot version not found')
+            asset = None
+            if version.media_asset_id:
+                asset = horizons_assets_by_id.get(version.media_asset_id)
+                if asset is None:
+                    raise HTTPException(status_code=404, detail='Horizons media asset not found')
+            elif refs.horizons_media_asset_id:
+                raise HTTPException(status_code=409, detail='Shot version is not linked to a media asset')
+            if refs.horizons_media_asset_id:
+                explicit_asset = horizons_assets_by_id.get(refs.horizons_media_asset_id)
+                if explicit_asset is None:
+                    raise HTTPException(status_code=404, detail='Horizons media asset not found')
+                if asset and explicit_asset.id != asset.id:
+                    raise HTTPException(status_code=409, detail='Comment target refs do not agree on the same horizons object')
+                asset = explicit_asset
+            canonical_path = _normalize_comment_path(asset.file_path if asset else normalized_path)
+            targets.append(CommentTargetIdentity(
+                path=canonical_path,
+                project_id=project_id,
+                horizons_media_asset_id=asset.id if asset else refs.horizons_media_asset_id,
+                horizons_shot_version_id=version.id,
+            ))
+            continue
+
+        if normalized_path in horizons_assets_by_path:
+            raise HTTPException(status_code=409, detail='Horizons comment targets require explicit object refs')
+        targets.append(CommentTargetIdentity(path=normalized_path, project_id=project_id))
+
     return targets
+
+
+def count_comments_for_targets(
+    target_inputs: list[dict],
+    db: Session,
+    *,
+    project_id: str | None = None,
+) -> list[int]:
+    targets = resolve_comment_targets(target_inputs, db, project_id=project_id)
+    if not targets:
+        return []
+
+    rows = (
+        comment_scope_filter(
+            db.query(
+                Comment.horizons_shot_version_id,
+                Comment.horizons_media_asset_id,
+                Comment.file_path,
+                func.count(Comment.id),
+            ),
+            project_id=project_id,
+        )
+        .filter(build_comment_targets_in_filter(targets))
+        .group_by(
+            Comment.horizons_shot_version_id,
+            Comment.horizons_media_asset_id,
+            Comment.file_path,
+        )
+        .all()
+    )
+
+    version_counts: dict[str, int] = {}
+    asset_counts: dict[str, int] = {}
+    path_counts: dict[str, int] = {}
+    for version_id, asset_id, file_path, count in rows:
+        count_int = int(count or 0)
+        if version_id:
+            version_counts[version_id] = version_counts.get(version_id, 0) + count_int
+        elif asset_id:
+            asset_counts[asset_id] = asset_counts.get(asset_id, 0) + count_int
+        if file_path:
+            path_counts[file_path] = path_counts.get(file_path, 0) + count_int
+
+    counts: list[int] = []
+    for target in targets:
+        if target.horizons_shot_version_id:
+            counts.append(version_counts.get(target.horizons_shot_version_id, 0))
+        elif target.horizons_media_asset_id:
+            counts.append(asset_counts.get(target.horizons_media_asset_id, 0))
+        else:
+            counts.append(path_counts.get(target.path, 0))
+    return counts
 
 
 def load_comments_for_targets(
@@ -1100,15 +1365,32 @@ def load_comments_for_targets(
     *,
     project_id: str | None = None,
     include_media_data: bool = True,
+    include_annotations: bool = True,
 ) -> list[list[Comment]]:
     targets = resolve_comment_targets(target_inputs, db, project_id=project_id)
     if not targets:
         return []
 
+    defer_annotation = (not include_media_data) or (not include_annotations)
+    defer_attachments = not include_media_data
     query = comment_scope_filter(db.query(Comment), project_id=project_id)
-    if not include_media_data:
-        query = query.options(defer(Comment.annotation_data), defer(Comment.attachments_data))
-    rows = query.filter(or_(*[build_comment_target_filter(target) for target in targets])).order_by(Comment.created_at.asc(), Comment.id.asc()).all()
+    if defer_annotation:
+        query = query.options(defer(Comment.annotation_data))
+    if defer_attachments:
+        query = query.options(defer(Comment.attachments_data))
+    query = query.filter(build_comment_targets_in_filter(targets)).order_by(Comment.created_at.asc(), Comment.id.asc())
+    if defer_annotation:
+        raw_rows = query.add_columns(
+            and_(Comment.annotation_data.isnot(None), Comment.annotation_data != '')
+        ).all()
+        rows: list[Comment] = []
+        for comment, has_annotation in raw_rows:
+            comment._has_annotation = bool(has_annotation)
+            rows.append(comment)
+    else:
+        rows = query.all()
+        for comment in rows:
+            comment._has_annotation = bool(comment.annotation_data)
 
     grouped: list[list[Comment]] = [[] for _ in targets]
     grouped_ids: list[set[int]] = [set() for _ in targets]
@@ -1143,6 +1425,8 @@ def load_comments_for_paths(
     db: Session,
     project_id: str | None = None,
     target_refs_by_path: dict[str, CommentTargetRefs] | None = None,
+    *,
+    include_annotations: bool = True,
 ) -> dict[str, list[Comment]]:
     normalized_paths = [_normalize_comment_path(path) for path in path_list if _normalize_comment_path(path)]
     if not normalized_paths:
@@ -1156,7 +1440,12 @@ def load_comments_for_paths(
         }
         for path in normalized_paths
     ]
-    grouped_lists = load_comments_for_targets(target_inputs, db, project_id=project_id)
+    grouped_lists = load_comments_for_targets(
+        target_inputs,
+        db,
+        project_id=project_id,
+        include_annotations=include_annotations,
+    )
 
     grouped: dict[str, list[Comment]] = {path: [] for path in normalized_paths}
     grouped_ids: dict[str, set[int]] = {path: set() for path in normalized_paths}

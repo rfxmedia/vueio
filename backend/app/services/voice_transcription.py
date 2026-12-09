@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import queue
@@ -22,6 +23,7 @@ logger = logging.getLogger('vueio.voice_transcription')
 settings = get_settings()
 
 MAX_PENDING_TRANSCRIPTIONS = 128
+TRANSCRIBER_IDLE_UNLOAD_SECONDS = 600
 _jobs: queue.Queue[tuple[int, str]] = queue.Queue(maxsize=MAX_PENDING_TRANSCRIPTIONS)
 _queued_jobs: set[tuple[int, str]] = set()
 _state_lock = threading.Lock()
@@ -59,7 +61,13 @@ def enqueue_voice_note_transcription(comment_id: int, attachment_id: str) -> boo
 def _recover_pending_voice_notes() -> int:
     recovered = 0
     with SessionLocal() as db:
-        comments = db.query(Comment).filter(Comment.attachments_data.isnot(None)).yield_per(100)
+        comments = (
+            db.query(Comment)
+            .filter(Comment.attachments_data.isnot(None))
+            .filter(Comment.attachments_data.contains('"audio"'))
+            .filter(Comment.attachments_data.contains('"peaks"'))
+            .yield_per(100)
+        )
         for comment in comments:
             if recovered >= MAX_PENDING_TRANSCRIPTIONS:
                 break
@@ -207,6 +215,14 @@ def _transcribe_job(comment_id: int, attachment_id: str) -> None:
     _save_result(comment_id, attachment_id, transcription=transcription, status='complete')
 
 
+def _unload_transcriber() -> None:
+    global _transcriber
+    if _transcriber is not None:
+        _transcriber = None
+        gc.collect()
+        logger.info('Unloaded idle Moonshine voice transcription model')
+
+
 def _worker_main() -> None:
     _recovery_needed.set()
     while True:
@@ -219,7 +235,14 @@ def _worker_main() -> None:
                 _recovery_needed.set()
             if recovered:
                 logger.info('Queued %s pending voice note transcription(s)', recovered)
-        comment_id, attachment_id = _jobs.get()
+        try:
+            if _transcriber is not None:
+                comment_id, attachment_id = _jobs.get(timeout=TRANSCRIBER_IDLE_UNLOAD_SECONDS)
+            else:
+                comment_id, attachment_id = _jobs.get()
+        except queue.Empty:
+            _unload_transcriber()
+            continue
         try:
             _transcribe_job(comment_id, attachment_id)
         except Exception:

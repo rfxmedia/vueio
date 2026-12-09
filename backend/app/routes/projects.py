@@ -13,6 +13,7 @@ from typing import Optional
 from fastapi import APIRouter, Cookie, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.db import get_db
@@ -66,6 +67,7 @@ from app.services.uploads import (
     cancel_authorized_upload_session,
     create_project_upload_session as start_project_upload_session,
     find_upload_item,
+    get_authorized_upload_item,
     get_authorized_upload_session,
     project_upload_scope,
     read_limited_upload_chunk,
@@ -73,7 +75,7 @@ from app.services.uploads import (
     revalidate_project_upload_write_access,
     serialize_upload_patch_response,
     serialize_upload_session,
-    write_bounded_upload,
+    write_bounded_upload_sync,
 )
 from app.services.user_access import has_app_access, is_admin_user, is_restricted_project_member
 
@@ -623,27 +625,36 @@ async def patch_project_upload_item(
     `Upload-Offset` is the number of bytes already sent. When the last chunk
     arrives, the file moves into the project folder.
     """
-    user, _auth_mode, _project, access_role = _require_project_access_ctx(db, project_id, vueio_session, x_vueio_agent_key, required_role='viewer')
-    upload_scope = project_upload_scope(db, project_id, user)
-    session, items = get_authorized_upload_session(db, upload_scope, session_id=session_id)
-    revalidate_project_upload_write_access(
-        db,
-        project_id=project_id,
-        user=user,
-        access_role=access_role,
-        session=session,
-    )
-    item = find_upload_item(items, item_id)
+    def _prepare():
+        user, _auth_mode, _project, access_role = _require_project_access_ctx(
+            db, project_id, vueio_session, x_vueio_agent_key, required_role='viewer'
+        )
+        upload_scope = project_upload_scope(db, project_id, user)
+        session, item = get_authorized_upload_item(db, upload_scope, session_id=session_id, item_id=item_id)
+        revalidate_project_upload_write_access(
+            db,
+            project_id=project_id,
+            user=user,
+            access_role=access_role,
+            session=session,
+        )
+        return upload_scope, session, item
+
+    upload_scope, session, item = await run_in_threadpool(_prepare)
     chunk = await read_limited_upload_chunk(request)
-    session, _items, item = append_authorized_upload_chunk(
-        db,
-        upload_scope,
-        session=session,
-        item=item,
-        offset=upload_offset,
-        chunk=chunk,
-    )
-    return serialize_upload_patch_response(session, item)
+
+    def _append():
+        updated_session, _items, updated_item = append_authorized_upload_chunk(
+            db,
+            upload_scope,
+            session=session,
+            item=item,
+            offset=upload_offset,
+            chunk=chunk,
+        )
+        return serialize_upload_patch_response(updated_session, updated_item)
+
+    return await run_in_threadpool(_append)
 
 
 @router.delete('/api/projects/{project_id}/uploads/{session_id}/items/{item_id}', summary='Cancel one file of a project upload')
@@ -681,7 +692,7 @@ def delete_project_upload_session(
 
 
 @router.post('/api/projects/{project_id}/import', summary='Upload a file to a project')
-async def import_file_to_project(project_id: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), target_folder: str = Form(''), file: UploadFile = File(...), db: Session = Depends(get_db)):
+def import_file_to_project(project_id: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), target_folder: str = Form(''), file: UploadFile = File(...), db: Session = Depends(get_db)):
     """Upload one file into a project folder.
 
     `target_folder` is relative to the project folder. Leave it empty for the
@@ -707,7 +718,7 @@ async def import_file_to_project(project_id: str, vueio_session: str = Cookie(No
     temp_path = target_dir / f'.upload_{uuid.uuid4().hex}.tmp'
     file_size = 0
     try:
-        file_size = await write_bounded_upload(file, temp_path, root_dir=project_dir)
+        file_size = write_bounded_upload_sync(file, temp_path, root_dir=project_dir)
 
         def build_dest(counter: int) -> Path:
             name = f'{base_name}{extension}' if counter == 0 else f'{base_name}_{counter}{extension}'

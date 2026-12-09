@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Cookie, Header, HTTPException
+from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import SessionLocal
@@ -31,11 +33,16 @@ from app.services.user_access import (
 
 settings = get_settings()
 SESSION_TTL_SECONDS = settings.SESSION_COOKIE_MAX_AGE
+SESSION_TOUCH_INTERVAL_SECONDS = 300
 PBKDF2_ITERATIONS = 310000
 PBKDF2_PREFIX = 'pbkdf2_sha256'
 _request_agent_key: ContextVar[str | None] = ContextVar('vueio_request_agent_key', default=None)
 _request_agent_identity: ContextVar[dict | None] = ContextVar('vueio_request_agent_identity', default=None)
+_request_agent_user: ContextVar[tuple[str, dict] | None] = ContextVar('vueio_request_agent_user', default=None)
 _request_internal_call: ContextVar[bool] = ContextVar('vueio_request_internal_call', default=False)
+_users_cache_lock = threading.Lock()
+_users_cache_key: tuple[str, int, int, int] | None = None
+_users_cache_data: dict[str, dict] | None = None
 # Set only on requests the MCP server makes inside the engine. Clients cannot
 # set ASGI scope keys, so this marks a call as coming from /api/mcp.
 INTERNAL_CALL_SCOPE_KEY = 'vueio.internal_call'
@@ -77,11 +84,46 @@ def credential_is_current(user: dict | None, issued_at: float | None) -> bool:
     return bool(user) and (issued_at or 0) >= max(user.get('created_at') or 0, user.get('credentials_changed_at') or 0)
 
 
-def request_agent_credential(request) -> str | None:
-    scheme, _, token = (request.headers.get('authorization') or '').partition(' ')
+def agent_credential_from_headers(headers) -> str | None:
+    scheme, _, token = (headers.get('authorization') or '').partition(' ')
     if scheme.lower() == 'bearer':
         return token.strip() or 'invalid'
-    return request.headers.get('x-vueio-agent-key')
+    return headers.get('x-vueio-agent-key')
+
+
+def request_agent_credential(request) -> str | None:
+    return agent_credential_from_headers(request.headers)
+
+
+def resolve_request_agent_context(
+    agent_key: str | None,
+    *,
+    touch: bool = True,
+) -> tuple[dict | None, dict | None]:
+    """Identify an agent-key request and its active user once, before routes run.
+
+    An explicit agent credential wins over a browser cookie.
+    """
+    if not agent_key:
+        return None, None
+    if agent_key.startswith(OAUTH_ACCESS_TOKEN_PREFIX):
+        identity = _oauth_agent_identity(agent_key)
+        if identity is None:
+            return None, None
+        return identity, load_users().get(identity['user_id'])
+    db = SessionLocal()
+    try:
+        record = resolve_agent_key_record(db, agent_key)
+        if record is None:
+            return None, None
+        user = load_users().get(record.user_id)
+        if not credential_is_current(user, record.created_at):
+            return None, None
+        if touch:
+            touch_agent_key(record, db)
+        return {'key_id': record.id, 'name': record.name, 'user_id': record.user_id}, user
+    finally:
+        db.close()
 
 
 def resolve_request_agent_identity(agent_key: str | None, session_id: str | None = None) -> dict | None:
@@ -90,18 +132,8 @@ def resolve_request_agent_identity(agent_key: str | None, session_id: str | None
     An explicit agent credential wins over a browser cookie.
     Used for attribution and retries, never for permission decisions.
     """
-    if not agent_key:
-        return None
-    if agent_key.startswith(OAUTH_ACCESS_TOKEN_PREFIX):
-        return _oauth_agent_identity(agent_key)
-    db = SessionLocal()
-    try:
-        record = resolve_agent_key_record(db, agent_key)
-        if record is None or not credential_is_current(load_users().get(record.user_id), record.created_at):
-            return None
-        return {'key_id': record.id, 'name': record.name, 'user_id': record.user_id}
-    finally:
-        db.close()
+    identity, _user = resolve_request_agent_context(agent_key, touch=False)
+    return identity
 
 
 def set_request_agent_identity(identity: dict | None) -> Token:
@@ -114,6 +146,27 @@ def reset_request_agent_identity(token: Token) -> None:
 
 def get_request_agent_identity() -> dict | None:
     return _request_agent_identity.get()
+
+
+def set_request_agent_user(agent_key: str | None, user: dict | None) -> Token:
+    normalized_key = (agent_key or '').strip()
+    if not normalized_key or user is None:
+        return _request_agent_user.set(None)
+    return _request_agent_user.set((normalized_key, _clone_user_record(user)))
+
+
+def reset_request_agent_user(token: Token) -> None:
+    _request_agent_user.reset(token)
+
+
+def get_request_agent_user(agent_key: str | None = None) -> dict | None:
+    cached = _request_agent_user.get()
+    if cached is None:
+        return None
+    cached_key, cached_user = cached
+    if agent_key is not None and cached_key != (agent_key or '').strip():
+        return None
+    return _clone_user_record(cached_user)
 
 
 def _legacy_sha256_hash(password: str) -> str:
@@ -184,16 +237,73 @@ def _fsync_parent(path: Path) -> None:
         os.close(directory_fd)
 
 
+def _clone_value(value):
+    if isinstance(value, dict):
+        return {key: _clone_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_value(item) for item in value]
+    return value
+
+
+def _clone_user_record(record: dict) -> dict:
+    return {key: _clone_value(item) for key, item in record.items()}
+
+
+def _clone_users_map(users: dict[str, dict]) -> dict[str, dict]:
+    return {username: _clone_user_record(record) for username, record in users.items()}
+
+
+def invalidate_users_cache() -> None:
+    global _users_cache_key, _users_cache_data
+    with _users_cache_lock:
+        _users_cache_key = None
+        _users_cache_data = None
+
+
+def _users_file_stat_key(path: Path) -> tuple[str, int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+
+
 def load_users() -> dict:
-    """Load users from JSON file."""
+    """Load users from JSON file with stat-keyed in-memory caching."""
+    global _users_cache_key, _users_cache_data
+    path = settings.users_file
+    stat_key = _users_file_stat_key(path)
+    if stat_key is not None:
+        with _users_cache_lock:
+            if _users_cache_key == stat_key and _users_cache_data is not None:
+                return _clone_users_map(_users_cache_data)
     with _locked_users_file(exclusive=False):
-        return _read_users_unlocked()
+        stat_key = _users_file_stat_key(path)
+        if stat_key is None:
+            invalidate_users_cache()
+            return {}
+        with _users_cache_lock:
+            if _users_cache_key == stat_key and _users_cache_data is not None:
+                return _clone_users_map(_users_cache_data)
+        users = _read_users_unlocked()
+        after_key = _users_file_stat_key(path)
+        with _users_cache_lock:
+            if after_key is not None:
+                _users_cache_key = after_key
+                _users_cache_data = _clone_users_map(users)
+            else:
+                _users_cache_key = None
+                _users_cache_data = None
+        return users
 
 
 def save_users(users: dict) -> None:
     """Save users to JSON file."""
     with _locked_users_file(exclusive=True):
-        _write_users_unlocked(users)
+        try:
+            _write_users_unlocked(users)
+        finally:
+            invalidate_users_cache()
 
 
 def _read_users_unlocked() -> dict:
@@ -220,6 +330,7 @@ def _write_users_unlocked(users: dict) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, settings.users_file)
+        invalidate_users_cache()
         _fsync_parent(settings.users_file)
     except Exception:
         try:
@@ -231,10 +342,13 @@ def _write_users_unlocked(users: dict) -> None:
 def mutate_users(mutator: Callable[[dict], object]) -> object:
     """Hold the users.json write lock across read, mutation, normalize, and replace."""
     with _locked_users_file(exclusive=True):
-        users = _read_users_unlocked()
-        result = mutator(users)
-        _write_users_unlocked(users)
-        return result
+        try:
+            users = _read_users_unlocked()
+            result = mutator(users)
+            _write_users_unlocked(users)
+            return result
+        finally:
+            invalidate_users_cache()
 
 
 def mutate_users_and_revoke_sessions(
@@ -248,15 +362,18 @@ def mutate_users_and_revoke_sessions(
     from app.services.oauth import delete_user_grants
 
     with _locked_users_file(exclusive=True):
-        users = _read_users_unlocked()
-        result = mutator(users)
-        if user_id in users:
-            users[user_id]['credentials_changed_at'] = time.time()
-        destroy_user_sessions(user_id, exclude_session_id=exclude_session_id)
-        delete_user_agent_keys(user_id)
-        delete_user_grants(user_id)
-        _write_users_unlocked(users)
-        return result
+        try:
+            users = _read_users_unlocked()
+            result = mutator(users)
+            if user_id in users:
+                users[user_id]['credentials_changed_at'] = time.time()
+            destroy_user_sessions(user_id, exclude_session_id=exclude_session_id)
+            delete_user_agent_keys(user_id)
+            delete_user_grants(user_id)
+            _write_users_unlocked(users)
+            return result
+        finally:
+            invalidate_users_cache()
 
 
 def serialize_auth_user(user: dict) -> dict:
@@ -335,39 +452,66 @@ def destroy_user_sessions(user_id: str, *, exclude_session_id: str | None = None
         db.close()
 
 
-def get_user_from_session(session_id: str | None, *, allow_agent_fallback: bool = True) -> Optional[dict]:
-    if get_request_agent_key():
-        return get_user_from_agent_key(get_request_agent_key()) if allow_agent_fallback else None
+def get_user_from_session(
+    session_id: str | None,
+    *,
+    allow_agent_fallback: bool = True,
+    touch: bool = True,
+    db: Session | None = None,
+) -> Optional[dict]:
+    agent_key = get_request_agent_key()
+    if agent_key:
+        return get_user_from_agent_key(agent_key) if allow_agent_fallback else None
     if not session_id:
-        return get_user_from_agent_key(get_request_agent_key()) if allow_agent_fallback else None
+        return get_user_from_agent_key(agent_key) if allow_agent_fallback else None
 
     now = time.time()
-    db = SessionLocal()
+    owns_db = db is None
+    query_db = SessionLocal() if owns_db else db
     try:
-        session = db.query(UserSession).filter(UserSession.id == session_id).first()
+        session = query_db.query(UserSession).filter(UserSession.id == session_id).first()
         if not session:
-            return get_user_from_agent_key(get_request_agent_key()) if allow_agent_fallback else None
+            return get_user_from_agent_key(agent_key) if allow_agent_fallback else None
         if session.expires_at <= now:
-            db.delete(session)
-            db.commit()
-            return get_user_from_agent_key(get_request_agent_key()) if allow_agent_fallback else None
-        session.last_accessed = now
-        session.expires_at = now + SESSION_TTL_SECONDS
-        db.commit()
+            if owns_db:
+                query_db.delete(session)
+                query_db.commit()
+            else:
+                with SessionLocal() as write_db:
+                    write_db.query(UserSession).filter(UserSession.id == session_id).delete()
+                    write_db.commit()
+            return get_user_from_agent_key(agent_key) if allow_agent_fallback else None
         user_id = session.user_id
+        needs_touch = bool(touch and (now - (session.last_accessed or 0)) >= SESSION_TOUCH_INTERVAL_SECONDS)
+        if needs_touch:
+            if owns_db:
+                session.last_accessed = now
+                session.expires_at = now + SESSION_TTL_SECONDS
+                query_db.commit()
+            else:
+                with SessionLocal() as write_db:
+                    write_db.query(UserSession).filter(UserSession.id == session_id).update(
+                        {'last_accessed': now, 'expires_at': now + SESSION_TTL_SECONDS},
+                        synchronize_session=False,
+                    )
+                    write_db.commit()
     finally:
-        db.close()
+        if owns_db:
+            query_db.close()
 
     users = load_users()
     user = users.get(user_id)
     if user:
         return user
-    return get_user_from_agent_key(get_request_agent_key()) if allow_agent_fallback else None
+    return get_user_from_agent_key(agent_key) if allow_agent_fallback else None
 
 
 def get_user_from_agent_key(agent_key: str | None) -> Optional[dict]:
     if not agent_key:
         return None
+    cached_user = get_request_agent_user(agent_key)
+    if cached_user is not None:
+        return cached_user
     if agent_key.startswith(OAUTH_ACCESS_TOKEN_PREFIX):
         identity = _oauth_agent_identity(agent_key)
         if identity is None:

@@ -43,7 +43,7 @@
         </header>
 
         <div v-if="active" class="upload-tray-bar" aria-hidden="true">
-          <span :style="{ width: `${overallPercent}%` }"></span>
+          <span :style="{ transform: `scaleX(${overallPercent / 100})` }"></span>
         </div>
 
         <div v-show="!collapsed" id="upload-tray-list" class="upload-tray-body">
@@ -113,6 +113,21 @@ const rootEl = ref(null)
 const collapsed = ref(false)
 let hideTimer = null
 let resizeObserver = null
+let lastTraySpace = ''
+
+function setUploadTraySpace(nextValue) {
+  if (nextValue === lastTraySpace) return
+  lastTraySpace = nextValue
+  const targets = [
+    document.querySelector('.main-wrapper'),
+    document.querySelector('.v-toast-viewport'),
+  ]
+  for (const target of targets) {
+    if (!target) continue
+    if (nextValue) target.style.setProperty('--v-upload-tray-space', nextValue)
+    else target.style.removeProperty('--v-upload-tray-space')
+  }
+}
 
 const items = computed(() => props.upload.uploadQueue || [])
 const active = computed(() => Boolean(props.upload.uploadHasActive))
@@ -205,13 +220,13 @@ watch(() => items.value.length, (count, previous) => {
 watch(rootEl, (el) => {
   resizeObserver?.disconnect()
   resizeObserver = null
-  const root = document.documentElement
   if (!el) {
-    root.style.removeProperty('--v-upload-tray-space')
+    setUploadTraySpace('')
     return
   }
   resizeObserver = new ResizeObserver(([entry]) => {
-    root.style.setProperty('--v-upload-tray-space', `${Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? el.offsetHeight) + 10}px`)
+    const height = Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? el.offsetHeight)
+    setUploadTraySpace(`${height + 10}px`)
   })
   resizeObserver.observe(el)
 })
@@ -219,7 +234,7 @@ watch(rootEl, (el) => {
 onBeforeUnmount(() => {
   clearTimeout(hideTimer)
   resizeObserver?.disconnect()
-  document.documentElement.style.removeProperty('--v-upload-tray-space')
+  setUploadTraySpace('')
 })
 </script>
 
@@ -311,9 +326,11 @@ onBeforeUnmount(() => {
 
 .upload-tray-bar span {
   display: block;
+  width: 100%;
   height: 100%;
   background: var(--upload-tray-tone);
-  transition: width var(--v-duration-normal) var(--v-ease-soft);
+  transform-origin: left center;
+  transition: transform var(--v-duration-normal) var(--v-ease-soft);
 }
 
 .upload-tray-body {

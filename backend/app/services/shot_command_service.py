@@ -21,8 +21,7 @@ from app.services.horizons.shots import (
 from app.services.horizons.common import _normalize_horizon_tracker_tags
 from app.services.horizons.team import (
     apply_horizon_assignee_changes,
-    get_horizon_shot_assignee_ids,
-    serialize_horizon_shot_assignees,
+    serialize_horizon_shot_assignments,
 )
 from app.services.horizons.trackers import _deserialize_horizon_tracker_tags, _serialize_horizon_tracker_tags, update_horizon_tracker
 from app.services.horizons.projects import require_horizon_project_writable
@@ -102,14 +101,15 @@ class ShotCommandService(ShotCommandBase):
             raise HTTPException(status_code=403, detail='Members with review access can only update assigned shot status and tag')
         self._lock_history(ctx)
         shot = self._shot(ctx, shot_ref)
+        old_assignment = serialize_horizon_shot_assignments(self.db, [shot])[shot.id]
         old = {
             'shot_code': shot.shot_code,
             'description': shot.description,
             'status': shot.status,
             'category': shot.category,
             'assignee_user_id': shot.assignee_user_id,
-            'assignee_ids': get_horizon_shot_assignee_ids(shot),
-            'assignees': serialize_horizon_shot_assignees(shot),
+            'assignee_ids': old_assignment['assignee_user_ids'],
+            'assignees': old_assignment['assignees'],
         }
         updated = _update_horizon_shot_no_commit(
             self.db,
@@ -496,7 +496,13 @@ class ShotCommandService(ShotCommandBase):
         now = time.time()
         changed: list[dict] = []
         unchanged: list[dict] = []
-        for shot in self._resolve_unique_shots(ctx, normalize_bulk_shot_refs(shot_refs)):
+        target_shots = self._resolve_unique_shots(ctx, normalize_bulk_shot_refs(shot_refs))
+        assignments_by_shot = (
+            serialize_horizon_shot_assignments(self.db, target_shots)
+            if {'assignee_user_id', 'assignee_user_ids'} & fields
+            else {}
+        )
+        for shot in target_shots:
             changes: dict[str, dict] = {}
             if 'status' in fields and shot.status != next_status:
                 changes['status'] = {'old_value': shot.status, 'new_value': next_status}
@@ -505,8 +511,9 @@ class ShotCommandService(ShotCommandBase):
                 changes['category'] = {'old_value': shot.category or None, 'new_value': next_category, 'old_tag': shot.category or None, 'tag': next_category}
                 shot.category = next_category
             if {'assignee_user_id', 'assignee_user_ids'} & fields:
-                old_ids = get_horizon_shot_assignee_ids(shot)
-                old_assignees = serialize_horizon_shot_assignees(shot)
+                shot_assignment = assignments_by_shot[shot.id]
+                old_ids = shot_assignment['assignee_user_ids']
+                old_assignees = shot_assignment['assignees']
                 if changes_assignees:
                     next_assignee_ids, next_assignees = self._resolve_assignees(
                         None,
@@ -606,18 +613,34 @@ class ShotCommandService(ShotCommandBase):
         if not stem_to_relpath:
             return ShotCommandResult(response_hint={'scanned': 0, 'matched_files': 0, 'updated_versions': 0, 'skipped_existing': 0, 'unmatched_files': []})
         shots_by_stem: dict[str, list[HorizonShot]] = {}
-        version_cache: dict[str, list[HorizonShotVersion]] = {}
-        asset_map: dict[str, MediaAsset] = {}
         validated_shots = [self._shot(ctx, shot) for shot in shots]
+        version_cache: dict[str, list[HorizonShotVersion]] = {shot.id: [] for shot in validated_shots}
+        asset_map: dict[str, MediaAsset] = {}
+        shot_ids = [shot.id for shot in validated_shots]
+        chunk_size = 500
+        for start in range(0, len(shot_ids), chunk_size):
+            chunk = shot_ids[start:start + chunk_size]
+            for version in (
+                self.db.query(HorizonShotVersion)
+                .filter(HorizonShotVersion.project_id == ctx.project_id)
+                .filter(HorizonShotVersion.shot_id.in_(chunk))
+                .order_by(HorizonShotVersion.created_at.asc(), HorizonShotVersion.id.asc())
+                .all()
+            ):
+                version_cache.setdefault(version.shot_id, []).append(version)
+        needed_asset_ids = sorted({
+            version.media_asset_id
+            for versions in version_cache.values()
+            for version in versions
+            if version.media_asset_id
+        })
+        for start in range(0, len(needed_asset_ids), chunk_size):
+            chunk = needed_asset_ids[start:start + chunk_size]
+            for asset in self.db.query(MediaAsset).filter(MediaAsset.id.in_(chunk)).all():
+                asset_map[asset.id] = asset
         for shot in validated_shots:
-            versions = list_horizon_shot_versions(self.db, ctx.project_id, shot.id)
-            version_cache[shot.id] = versions
+            versions = version_cache.get(shot.id) or []
             shots_by_stem.setdefault((shot.shot_code or '').strip().lower(), []).append(shot)
-            for version in versions:
-                if version.media_asset_id and version.media_asset_id not in asset_map:
-                    asset = self.db.query(MediaAsset).filter(MediaAsset.id == version.media_asset_id).first()
-                    if asset:
-                        asset_map[asset.id] = asset
             latest_asset = asset_map.get(versions[-1].media_asset_id) if versions and versions[-1].media_asset_id else None
             latest_stem = Path(latest_asset.file_path).stem.strip().lower() if latest_asset and latest_asset.file_path else ''
             if latest_stem:

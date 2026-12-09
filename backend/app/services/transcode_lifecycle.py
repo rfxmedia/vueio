@@ -433,7 +433,50 @@ def _contained_transcode_output(job: TranscodeJob) -> Path | None:
     return output.parent if output.suffix.lower() == '.m3u8' else output
 
 
-def _transcode_artifact_paths(job: TranscodeJob) -> set[Path]:
+_HLS_SIBLING_SUFFIXES = ('.pkg', '.part', '.migrate', '.old', '.tmp')
+
+
+@dataclass(frozen=True)
+class _TranscodeDirIndex:
+    hls_indexes_by_job_key: dict[str, set[Path]]
+    hls_indexes_by_base: dict[str, set[Path]]
+    hls_siblings_by_base: dict[str, set[Path]]
+
+
+def _build_transcode_dir_index(transcode_dir: Path) -> _TranscodeDirIndex:
+    by_job_key: dict[str, set[Path]] = {}
+    by_base: dict[str, set[Path]] = {}
+    siblings_by_base: dict[str, set[Path]] = {}
+    try:
+        entries = list(os.scandir(transcode_dir))
+    except OSError:
+        return _TranscodeDirIndex(by_job_key, by_base, siblings_by_base)
+
+    for entry in entries:
+        name = entry.name
+        path = Path(entry.path)
+        if name.endswith('.hls.json'):
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            job_key = data.get('package_job_key')
+            if isinstance(job_key, str) and job_key:
+                by_job_key.setdefault(job_key, set()).add(path)
+            package_dir = str(data.get('package_dir') or '')
+            base_name = package_dir.partition('.')[0]
+            if base_name:
+                by_base.setdefault(base_name, set()).add(path)
+        elif name.endswith(_HLS_SIBLING_SUFFIXES):
+            base_name = name.partition('.')[0]
+            if base_name and name.startswith(f'{base_name}.'):
+                siblings_by_base.setdefault(base_name, set()).add(path)
+    return _TranscodeDirIndex(by_job_key, by_base, siblings_by_base)
+
+
+def _transcode_artifact_paths(job: TranscodeJob, *, dir_index: _TranscodeDirIndex | None = None) -> set[Path]:
     """Return every cache path owned by one persisted transcode job."""
     from app.services.media_resolution import hls_package_dir_for_identity, transcode_cache_path_for_identity
 
@@ -454,18 +497,10 @@ def _transcode_artifact_paths(job: TranscodeJob) -> set[Path]:
     hls_base = hls_package_dir_for_identity(job.file_path)
     paths.add(hls_base)
     paths.add(hls_base.with_name(f'{hls_base.name}.current.json'))
-    for candidate in hls_base.parent.glob(f'{hls_base.name}.*'):
-        if candidate.name.startswith(f'{hls_base.name}.') and candidate.name.endswith(
-            ('.pkg', '.part', '.migrate', '.old', '.tmp')
-        ):
-            paths.add(candidate)
-    for index_path in hls_base.parent.glob('*.hls.json'):
-        try:
-            data = json.loads(index_path.read_text(encoding='utf-8'))
-        except Exception:
-            continue
-        if data.get('package_job_key') == job.file_path or str(data.get('package_dir') or '').startswith(f'{hls_base.name}.'):
-            paths.add(index_path)
+    index = dir_index if dir_index is not None else _build_transcode_dir_index(hls_base.parent)
+    paths.update(index.hls_siblings_by_base.get(hls_base.name, ()))
+    paths.update(index.hls_indexes_by_job_key.get(job.file_path, ()))
+    paths.update(index.hls_indexes_by_base.get(hls_base.name, ()))
     return paths
 
 
@@ -487,17 +522,18 @@ def _regular_file_bytes(path: Path) -> int:
     return total
 
 
-def _tracked_transcode_cache_bytes(jobs: list[TranscodeJob]) -> int:
+def _tracked_transcode_cache_bytes(jobs: list[TranscodeJob], *, dir_index: _TranscodeDirIndex | None = None) -> int:
     """Measure only artifacts owned by transcode jobs.
 
     Thumbnails and other rebuildable caches live beside the transcode cache but
     have different ownership and lifecycle rules. Counting them here would make
     a transcode-only limit impossible to enforce safely.
     """
+    index = dir_index if dir_index is not None else _build_transcode_dir_index(settings.transcode_dir)
     total = 0
     seen: set[Path] = set()
     for job in jobs:
-        for artifact in _transcode_artifact_paths(job):
+        for artifact in _transcode_artifact_paths(job, dir_index=index):
             if artifact in seen:
                 continue
             seen.add(artifact)
@@ -517,7 +553,8 @@ def enforce_transcode_cache_budget(db: Session | None = None, *, expire_unused: 
         session = SessionLocal()
     try:
         all_jobs = session.query(TranscodeJob).all()
-        current_bytes = _tracked_transcode_cache_bytes(all_jobs)
+        dir_index = _build_transcode_dir_index(settings.transcode_dir)
+        current_bytes = _tracked_transcode_cache_bytes(all_jobs, dir_index=dir_index)
         result = {
             'budget_bytes': budget,
             'before_bytes': current_bytes,
@@ -568,7 +605,7 @@ def enforce_transcode_cache_budget(db: Session | None = None, *, expire_unused: 
                     continue
                 if not over_budget and (max_idle is None or time.time() - last_accessed < max_idle):
                     continue
-                artifact_paths = _transcode_artifact_paths(fresh_job)
+                artifact_paths = _transcode_artifact_paths(fresh_job, dir_index=dir_index)
                 if not artifact_paths:
                     continue
                 artifact_bytes = sum(_regular_file_bytes(path) for path in artifact_paths)
@@ -584,7 +621,13 @@ def enforce_transcode_cache_budget(db: Session | None = None, *, expire_unused: 
             current_bytes = max(0, current_bytes - artifact_bytes)
             result['evicted_jobs'] += 1
             result['evicted_bytes'] += artifact_bytes
-        result['after_bytes'] = _tracked_transcode_cache_bytes(session.query(TranscodeJob).all())
+        if result['evicted_jobs'] > 0:
+            result['after_bytes'] = _tracked_transcode_cache_bytes(
+                session.query(TranscodeJob).all(),
+                dir_index=_build_transcode_dir_index(settings.transcode_dir),
+            )
+        else:
+            result['after_bytes'] = current_bytes
         return result
     finally:
         if owns_session:

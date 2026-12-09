@@ -116,7 +116,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 const props = defineProps({
   project: { type: Object, default: null },
@@ -137,6 +137,14 @@ const emit = defineEmits(['view-tracker'])
 
 const imageFailed = ref(false)
 const logoFailed = ref(false)
+
+onMounted(() => {
+  document.body?.classList.toggle('is-tracker-delivery-mode', true)
+})
+
+onBeforeUnmount(() => {
+  document.body?.classList.toggle('is-tracker-delivery-mode', false)
+})
 
 const projectTitle = computed(() => props.project?.title || 'Project Delivery')
 const teamName = computed(() => String(props.teamName || '').trim() || 'Vue')
@@ -210,7 +218,7 @@ function handleLogoError(event) {
 
 <style scoped>
 /* ─── Shell adjustments while delivery is active ────────────────────────── */
-:global(.main-wrapper:has(.tracker-delivery) .unified-nav) {
+:global(body.is-tracker-delivery-mode .main-wrapper .unified-nav) {
   position: absolute;
   top: 0;
   left: 0;
@@ -223,11 +231,11 @@ function handleLogoError(event) {
   pointer-events: auto;
 }
 
-:global(.main-wrapper:has(.tracker-delivery) .unified-nav .nav-brand) {
+:global(body.is-tracker-delivery-mode .main-wrapper .unified-nav .nav-brand) {
   opacity: 0.78;
 }
 
-:global(.main-wrapper:has(.tracker-delivery) .unified-nav .share-badge) {
+:global(body.is-tracker-delivery-mode .main-wrapper .unified-nav .share-badge) {
   display: inline-flex;
   align-items: center;
   height: 22px;
@@ -242,7 +250,7 @@ function handleLogoError(event) {
   text-transform: uppercase;
 }
 
-:global(.main-wrapper:has(.tracker-delivery) .unified-nav .share-origin-badge) {
+:global(body.is-tracker-delivery-mode .main-wrapper .unified-nav .share-origin-badge) {
   max-width: min(56vw, 460px);
   height: 22px;
   border-color: color-mix(in srgb, var(--v-accent) 18%, transparent);
@@ -250,17 +258,17 @@ function handleLogoError(event) {
   color: color-mix(in srgb, var(--v-text-secondary) 82%, transparent);
 }
 
-:global(.main-wrapper:has(.tracker-delivery) .unified-nav .nav-center:not(.share-origin-center)),
-:global(.main-wrapper:has(.tracker-delivery) .unified-nav .nav-right) {
+:global(body.is-tracker-delivery-mode .main-wrapper .unified-nav .nav-center:not(.share-origin-center)),
+:global(body.is-tracker-delivery-mode .main-wrapper .unified-nav .nav-right) {
   opacity: 0;
   pointer-events: none;
 }
 
-:global(.project-detail:has(.tracker-delivery) .project-header-bar) {
+:global(body.is-tracker-delivery-mode .project-detail .project-header-bar) {
   display: none;
 }
 
-:global(.project-detail:has(.tracker-delivery)) {
+:global(body.is-tracker-delivery-mode .project-detail) {
   background: var(--v-bg-black);
 }
 
@@ -365,8 +373,13 @@ function handleLogoError(event) {
   width: 720px;
   height: 720px;
   border-radius: 50%;
-  background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--v-accent) 18%, transparent) 0%, color-mix(in srgb, var(--v-accent) 4%, transparent) 38%, transparent 70%);
-  filter: blur(20px);
+  background: radial-gradient(
+    circle at 50% 50%,
+    color-mix(in srgb, var(--v-accent) 16%, transparent) 0%,
+    color-mix(in srgb, var(--v-accent) 7%, transparent) 26%,
+    color-mix(in srgb, var(--v-accent) 2%, transparent) 50%,
+    transparent 72%
+  );
   z-index: 1;
   opacity: 0;
   animation: td-aurora-glow 1800ms var(--td-ease) 220ms both;
@@ -907,13 +920,13 @@ function handleLogoError(event) {
 
 /* ─── Mobile ───────────────────────────────────────────────────────────── */
 @media (max-width: 820px) {
-  :global(.main-wrapper:has(.tracker-delivery) .unified-nav) {
+  :global(body.is-tracker-delivery-mode .main-wrapper .unified-nav) {
     height: 50px;
     padding-inline: 14px;
     background: linear-gradient(180deg, color-mix(in srgb, var(--v-bg-black) 76%, transparent), transparent);
   }
 
-  :global(.main-wrapper:has(.tracker-delivery) .unified-nav .share-origin-badge) {
+  :global(body.is-tracker-delivery-mode .main-wrapper .unified-nav .share-origin-badge) {
     max-width: calc(100vw - 28px);
   }
 

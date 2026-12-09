@@ -409,9 +409,38 @@ const emptyStateTitle = computed(() => readStatus.value === 'read' ? 'No notific
 const emptyStateCopy = computed(() => readStatus.value === 'read'
   ? 'Notifications you mark as read will appear here.'
   : 'New comments, assignments, and review updates will appear here.')
+const VERSION_EVENT_TYPES = new Set([
+  'version_added',
+  'versions_bulk_updated',
+  'version_published',
+  'version_kept_internal',
+  'version_removed_from_shares',
+  'brief_file_uploaded',
+  'shots_imported',
+])
+const COMMENT_EVENT_TYPES = new Set(['comment_added', 'comment_resolved', 'comment_deleted'])
+const STATUS_EVENT_TYPES = new Set(['status_changed', 'status_changed_bulk'])
+
+const filterCounts = computed(() => {
+  const counts = {
+    all: items.value.length,
+    comments: 0,
+    status: 0,
+    assignments: 0,
+    versions: 0,
+    downloads: 0,
+    updates: 0,
+  }
+  for (const item of items.value) {
+    const bucket = activityFilterForEvent(item.event_type)
+    counts[bucket] = (counts[bucket] || 0) + 1
+  }
+  return counts
+})
+
 const visibleFilters = computed(() => filters.filter((filter) => {
   if (filter.value === 'all' || filter.value === activeFilter.value) return true
-  return countForFilter(filter.value) > 0
+  return (filterCounts.value[filter.value] ?? 0) > 0
 }))
 const activityMetaLabel = computed(() => {
   const count = readStatus.value === 'unread'
@@ -505,25 +534,16 @@ async function handleMarkAllRead() {
 }
 
 function activityFilterForEvent(eventType) {
-  if ([
-    'version_added',
-    'versions_bulk_updated',
-    'version_published',
-    'version_kept_internal',
-    'version_removed_from_shares',
-    'brief_file_uploaded',
-    'shots_imported',
-  ].includes(eventType)) return 'versions'
-  if (['comment_added', 'comment_resolved', 'comment_deleted'].includes(eventType)) return 'comments'
+  if (VERSION_EVENT_TYPES.has(eventType)) return 'versions'
+  if (COMMENT_EVENT_TYPES.has(eventType)) return 'comments'
   if (eventType === 'assignee_changed') return 'assignments'
-  if (['status_changed', 'status_changed_bulk'].includes(eventType)) return 'status'
+  if (STATUS_EVENT_TYPES.has(eventType)) return 'status'
   if (eventType === 'download_started') return 'downloads'
   return 'updates'
 }
 
 function countForFilter(filterValue) {
-  if (filterValue === 'all') return items.value.length
-  return items.value.filter(item => activityFilterForEvent(item.event_type) === filterValue).length
+  return filterCounts.value[filterValue] ?? 0
 }
 
 function groupActivityItems(items) {

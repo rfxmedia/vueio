@@ -8,12 +8,16 @@ import subprocess
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timezone
+from email.utils import formatdate, parsedate_to_datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from fastapi import HTTPException, Response
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import FileResponse
+from PIL import Image, ImageOps
 
 from app.config import get_settings
 from app.services.media_encoding import can_decode_on_cuda
@@ -21,9 +25,10 @@ from app.services.projects import configured_project_storage_catalog, storage_ro
 
 settings = get_settings()
 
-THUMBNAIL_PLACEHOLDER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><rect width="320" height="180" fill="#101010"/><rect x="24" y="24" width="272" height="132" rx="8" fill="#1d1d1d" stroke="#2c2c2c"/><polygon points="138,80 138,100 158,90" fill="#6a6a6a"/><text x="160" y="126" text-anchor="middle" fill="#6a6a6a" font-family="Arial, sans-serif" font-size="12">Thumbnail queued</text></svg>"""
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.tif', '.heic', '.heif', '.exr', '.dpx'}
 GENERATED_IMAGE_PREVIEW_EXTENSIONS = {'.exr', '.dpx'}
+IMAGE_THUMBNAIL_PASSTHROUGH_EXTENSIONS = {'.jpg', '.jpeg', '.webp'}
+IMAGE_THUMBNAIL_PASSTHROUGH_MAX_BYTES = 64 * 1024
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.mxf', '.prores', '.r3d'}
 AUDIO_EXTENSIONS = {'.weba', '.m4a', '.mp3', '.wav', '.ogg', '.opus'}
 PDF_EXTENSIONS = {'.pdf'}
@@ -337,9 +342,170 @@ def get_video_info(path: Path, *, for_processing=False) -> dict:
         return {'duration': 0, 'frames': 0, 'fps': 24, 'resolution': 'unknown', 'codec': 'unknown', 'valid': False}
 
 
-THUMBNAIL_WIDTH = 960
+THUMBNAIL_WIDTH = 640
 DELIVERY_POSTER_WIDTH = 1920
+ENTITY_COVER_MAX_WIDTH = 1280
+
+
+def cached_image_media_type(path: Path, default: str = 'image/jpeg') -> str:
+    try:
+        with path.open('rb') as handle:
+            header = handle.read(16)
+    except OSError:
+        return default
+    if len(header) >= 12 and header[:4] == b'RIFF' and header[8:12] == b'WEBP':
+        return 'image/webp'
+    if header.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if header.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if header[:6] in (b'GIF87a', b'GIF89a'):
+        return 'image/gif'
+    return default
+
+
+def _file_etag(stat_result: os.stat_result) -> str:
+    return f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
+
+
+def etag_matches_request(request: Request | None, etag: str) -> bool:
+    if request is None or request.method not in {'GET', 'HEAD'}:
+        return False
+    if_none_match = request.headers.get('if-none-match')
+    if not if_none_match:
+        return False
+    target = etag.removeprefix('W/').strip()
+    for raw in if_none_match.split(','):
+        token = raw.strip()
+        if token == '*' or token.removeprefix('W/').strip() == target:
+            return True
+    return False
+
+
+def _not_modified_since(request: Request | None, mtime: float) -> bool:
+    if request is None or request.method not in {'GET', 'HEAD'}:
+        return False
+    if_modified_since = request.headers.get('if-modified-since')
+    if not if_modified_since:
+        return False
+    try:
+        since = parsedate_to_datetime(if_modified_since)
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        return int(mtime) <= int(since.timestamp())
+    except Exception:
+        return False
+
+
+def cached_file_response(
+    path: Path,
+    request: Request | None = None,
+    *,
+    media_type: str | None = None,
+    filename: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> Response:
+    stat_result = path.stat()
+    etag = _file_etag(stat_result)
+    last_modified = formatdate(stat_result.st_mtime, usegmt=True)
+    merged_headers = dict(headers or {})
+    merged_headers.setdefault('ETag', etag)
+    merged_headers.setdefault('Last-Modified', last_modified)
+
+    if request is not None and request.method in {'GET', 'HEAD'}:
+        if request.headers.get('if-none-match'):
+            if etag_matches_request(request, etag):
+                not_modified_headers = {k: v for k, v in merged_headers.items() if k.lower() != 'content-encoding'}
+                return Response(status_code=304, headers=not_modified_headers)
+        elif _not_modified_since(request, stat_result.st_mtime):
+            not_modified_headers = {k: v for k, v in merged_headers.items() if k.lower() != 'content-encoding'}
+            return Response(status_code=304, headers=not_modified_headers)
+
+    return FileResponse(
+        path,
+        media_type=media_type,
+        filename=filename,
+        headers=merged_headers,
+        stat_result=stat_result,
+    )
+
+
+def _prepare_pillow_image_for_webp(image: Image.Image, *, flatten_alpha: bool = False) -> Image.Image:
+    image = ImageOps.exif_transpose(image)
+    has_alpha = image.mode in {'RGBA', 'LA'} or 'transparency' in image.info
+    if has_alpha and flatten_alpha:
+        rgba = image.convert('RGBA')
+        background = Image.new('RGBA', rgba.size, (0, 0, 0, 255))
+        background.alpha_composite(rgba)
+        return background.convert('RGB')
+    if has_alpha:
+        return image.convert('RGBA')
+    if image.mode in {'I;16', 'I;16L', 'I;16B', 'I;16N'}:
+        return image.point(lambda value: value >> 8).convert('L').convert('RGB')
+    if image.mode != 'RGB':
+        return image.convert('RGB')
+    return image
+
+
+def generate_image_thumbnail_pillow(
+    source_path: Path,
+    output_path: Path,
+    *,
+    width: int = THUMBNAIL_WIDTH,
+    quality: int = 80,
+) -> bool:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(f'{output_path.stem}.{uuid4().hex}.part.webp')
+    try:
+        with Image.open(source_path) as raw:
+            image = _prepare_pillow_image_for_webp(raw)
+            max_width = max(320, int(width))
+            max_height = max(320, max_width * 4)
+            image.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
+            image.save(temporary, format='WEBP', quality=quality, method=4)
+        if temporary.is_file() and temporary.stat().st_size > 0:
+            temporary.replace(output_path)
+            return True
+        return False
+    except Exception:
+        return False
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def save_resized_webp_bytes(
+    contents: bytes,
+    output_path: Path,
+    *,
+    max_width: int = THUMBNAIL_WIDTH,
+    quality: int = 82,
+    flatten_alpha: bool = False,
+) -> None:
+    with Image.open(BytesIO(contents)) as raw:
+        image = _prepare_pillow_image_for_webp(raw, flatten_alpha=flatten_alpha)
+        target_width = max(320, int(max_width))
+        max_height = max(320, target_width * 4)
+        image.thumbnail((target_width, max_height), Image.Resampling.LANCZOS)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = output_path.with_name(f'{output_path.stem}.{uuid4().hex}.part.webp')
+        try:
+            image.save(temporary, format='WEBP', quality=quality, method=4)
+            temporary.replace(output_path)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def generate_thumbnail(media_path: Path, output_path: Path, *, width: int = THUMBNAIL_WIDTH) -> bool:
+    if is_image(media_path) and media_path.suffix.lower() not in GENERATED_IMAGE_PREVIEW_EXTENSIONS:
+        quality = 84 if width >= DELIVERY_POSTER_WIDTH else 80
+        if generate_image_thumbnail_pillow(media_path, output_path, width=width, quality=quality):
+            return True
     from app.services.media_processing import render_thumbnail
     temporary = output_path.with_name(f'{output_path.stem}.{uuid4().hex}.part{output_path.suffix}')
     try:
@@ -361,9 +527,8 @@ def generate_thumbnail(media_path: Path, output_path: Path, *, width: int = THUM
 
 def thumbnail_placeholder_response():
     return Response(
-        content=THUMBNAIL_PLACEHOLDER_SVG,
-        media_type='image/svg+xml',
-        headers={'Cache-Control': 'no-store, max-age=0'},
+        status_code=202,
+        headers={'Cache-Control': 'no-store, max-age=0', 'Retry-After': '2'},
     )
 
 
@@ -371,24 +536,55 @@ def build_thumbnail_response(
     full_path: Path,
     thumb_path: Path,
     *,
+    request: Request | None = None,
     missing_detail: str = 'Thumbnail not available',
     purge_empty_cache: bool = False,
     preferred_video_source: Path | None = None,
     queue_missing: bool = True,
     thumbnail_width: int = THUMBNAIL_WIDTH,
 ):
-    generated_image_preview = full_path.suffix.lower() in GENERATED_IMAGE_PREVIEW_EXTENSIONS
-    if is_image(full_path) and not generated_image_preview:
-        return FileResponse(
-            full_path,
-            headers={'Cache-Control': 'private, max-age=3600'},
-        )
+    ext = full_path.suffix.lower()
+    generated_image_preview = ext in GENERATED_IMAGE_PREVIEW_EXTENSIONS
+    if is_image(full_path):
+        source_stat = full_path.stat()
+        if thumb_path.exists():
+            thumb_stat = thumb_path.stat()
+            if thumb_stat.st_size > 0 and thumb_stat.st_mtime >= source_stat.st_mtime:
+                return cached_file_response(
+                    thumb_path,
+                    request=request,
+                    media_type=cached_image_media_type(thumb_path),
+                    headers={'Cache-Control': 'private, max-age=31536000, immutable'},
+                )
+            if thumb_stat.st_size == 0 and purge_empty_cache:
+                try:
+                    thumb_path.unlink()
+                except Exception:
+                    pass
+        if not generated_image_preview:
+            if ext in IMAGE_THUMBNAIL_PASSTHROUGH_EXTENSIONS and source_stat.st_size <= IMAGE_THUMBNAIL_PASSTHROUGH_MAX_BYTES:
+                return cached_file_response(
+                    full_path,
+                    request=request,
+                    media_type='image/webp' if ext == '.webp' else 'image/jpeg',
+                    headers={'Cache-Control': 'private, max-age=3600'},
+                )
+            quality = 84 if thumbnail_width >= DELIVERY_POSTER_WIDTH else 80
+            if generate_image_thumbnail_pillow(full_path, thumb_path, width=thumbnail_width, quality=quality):
+                if thumb_path.exists() and thumb_path.stat().st_size > 0:
+                    return cached_file_response(
+                        thumb_path,
+                        request=request,
+                        media_type=cached_image_media_type(thumb_path),
+                        headers={'Cache-Control': 'private, max-age=31536000, immutable'},
+                    )
 
     if thumb_path.exists():
         if thumb_path.stat().st_size > 0:
-            return FileResponse(
+            return cached_file_response(
                 thumb_path,
-                media_type='image/jpeg',
+                request=request,
+                media_type=cached_image_media_type(thumb_path),
                 headers={'Cache-Control': 'private, max-age=31536000, immutable'},
             )
         if purge_empty_cache:
@@ -397,19 +593,20 @@ def build_thumbnail_response(
             except Exception:
                 pass
 
-    if full_path.suffix.lower() in MODEL_EXTENSIONS:
+    if ext in MODEL_EXTENSIONS:
         # A publisher's browser renders model thumbnails with the review engine.
         from app.services.model_preview import model_thumbnail_path
         model_thumb = model_thumbnail_path(full_path)
         if model_thumb.is_file() and model_thumb.stat().st_size > 0:
-            return FileResponse(
+            return cached_file_response(
                 model_thumb,
-                media_type='image/jpeg',
-                headers={'Cache-Control': 'private, no-cache'},
+                request=request,
+                media_type=cached_image_media_type(model_thumb),
+                headers={'Cache-Control': 'private, max-age=300'},
             )
         raise HTTPException(status_code=404, detail=missing_detail)
 
-    if is_video(full_path) or generated_image_preview:
+    if is_video(full_path) or is_image(full_path):
         if not queue_missing:
             return thumbnail_placeholder_response()
         thumbnail_source = preferred_video_source if preferred_video_source and preferred_video_source.exists() else full_path

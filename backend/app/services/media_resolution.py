@@ -8,7 +8,7 @@ from app.config import get_settings
 from app.services.media import get_file_hash, get_safe_path
 from app.services.project_access import verify_path_in_project
 from app.services.project_links import find_link_target, join_rel_path, link_storage_scope
-from app.services.projects import get_project_dir, load_project_links, resolve_horizon_project_root, resolve_project_root_by_id
+from app.services.projects import get_project_dir, load_project_links, resolve_project_root, resolve_project_root_by_id
 
 settings = get_settings()
 STORAGE_SCOPE_ALIASES = {
@@ -28,17 +28,26 @@ def normalize_storage_scope(storage_scope: str | None) -> str | None:
     return STORAGE_SCOPE_ALIASES.get(value, value)
 
 
-def _resolve_project_path(project_id: str | None, file_path: str, *, db=None) -> tuple[Path | None, str | None, str | None]:
+def _resolve_project_path(
+    project_id: str | None,
+    file_path: str,
+    *,
+    db=None,
+    project_root: Path | None = None,
+) -> tuple[Path | None, str | None, str | None]:
     if not project_id or not file_path:
         return None, None, None
-    if db is not None:
+    if project_root is not None:
+        project_dir = project_root
+    elif db is not None:
         from app.models import HorizonProject
 
         # Configured projects must fail closed when their selected storage root
         # is unavailable. Projects that genuinely predate the database-backed
         # model still live under app data and retain their original resolver.
-        if db.get(HorizonProject, project_id) is not None:
-            project_dir = resolve_horizon_project_root(db, project_id)
+        project = db.get(HorizonProject, project_id)
+        if project is not None:
+            project_dir = resolve_project_root(project)
         else:
             project_dir = get_project_dir(project_id)
     else:
@@ -65,17 +74,24 @@ def _resolve_media_root_path(file_path: str) -> tuple[Path | None, str | None, s
     return None, None, None
 
 
-def resolve_media_target(file_path: str, project_id: Optional[str] = None, storage_scope: str | None = None, *, db=None) -> tuple[Path | None, str | None, str | None]:
+def resolve_media_target(
+    file_path: str,
+    project_id: Optional[str] = None,
+    storage_scope: str | None = None,
+    *,
+    db=None,
+    project_root: Path | None = None,
+) -> tuple[Path | None, str | None, str | None]:
     if not file_path:
         return None, None, None
 
     normalized_scope = normalize_storage_scope(storage_scope)
     if normalized_scope in PROJECT_ROOT_SCOPES:
-        return _resolve_project_path(project_id, file_path, db=db)
+        return _resolve_project_path(project_id, file_path, db=db, project_root=project_root)
     if normalized_scope in MEDIA_ROOT_SCOPES:
         return _resolve_media_root_path(file_path)
 
-    project_path, project_key, project_scope = _resolve_project_path(project_id, file_path, db=db)
+    project_path, project_key, project_scope = _resolve_project_path(project_id, file_path, db=db, project_root=project_root)
     if project_path:
         return project_path, project_key, project_scope
 
@@ -120,8 +136,6 @@ def get_media_cache_identity(
             return f'project:{project_id}:source:{source_signature(full_path)}:{file_path}'
         except OSError:
             return f'project:{project_id}:{file_path}'
-    if normalized_scope in MEDIA_ROOT_SCOPES:
-        return media_root_cache_identity(file_path)
 
     if project_id:
         try:
@@ -136,15 +150,28 @@ def get_media_cache_identity(
         return media_root_cache_identity(file_path)
 
 
-def resolve_media_asset_path(asset, project_id: Optional[str] = None, *, db=None) -> tuple[Path | None, str | None, str | None]:
-    full_path, resolved_job_key, storage_scope = resolve_media_target(asset.file_path, project_id or getattr(asset, 'project_id', None), getattr(asset, 'storage_scope', None), db=db)
+def resolve_media_asset_path(
+    asset,
+    project_id: Optional[str] = None,
+    *,
+    db=None,
+    project_root: Path | None = None,
+    validate_source: bool = True,
+) -> tuple[Path | None, str | None, str | None]:
+    full_path, resolved_job_key, storage_scope = resolve_media_target(
+        asset.file_path,
+        project_id or getattr(asset, 'project_id', None),
+        getattr(asset, 'storage_scope', None),
+        db=db,
+        project_root=project_root,
+    )
     if not full_path:
-        if db is not None:
+        if db is not None and validate_source:
             from app.services.media_assets import validate_media_asset_source
 
             validate_media_asset_source(db, asset, None)
         return None, f'asset:{asset.id}', storage_scope
-    if db is not None:
+    if db is not None and validate_source:
         from app.services.media_assets import validate_media_asset_source
 
         if not validate_media_asset_source(db, asset, full_path):
@@ -256,8 +283,7 @@ def legacy_media_source_identities(db, full_path: Path, canonical_identity: str)
     return list(dict.fromkeys(alias for alias in aliases if alias and alias != canonical_identity))
 
 
-def source_signature(path: Path) -> str:
-    stat = path.stat()
+def source_signature_from_stat(stat) -> str:
     payload = ':'.join(str(value) for value in (
         int(stat.st_size),
         int(getattr(stat, 'st_mtime_ns', int(stat.st_mtime * 1_000_000_000))),
@@ -266,6 +292,10 @@ def source_signature(path: Path) -> str:
         int(getattr(stat, 'st_ino', 0)),
     ))
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:24]
+
+
+def source_signature(path: Path) -> str:
+    return source_signature_from_stat(path.stat())
 
 
 GENERATED_THUMBNAIL_CACHE_VERSION = 'thumb-v3-960w-square-pixels'

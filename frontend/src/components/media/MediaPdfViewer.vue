@@ -123,14 +123,27 @@ let resizeObserver = null
 let pageIntersectionObserver = null
 let resizeTimer = 0
 let scrollFrame = 0
+let lastLayoutWidth = 0
 let pageOffsets = []
 const pageRenderTasks = new Map()
+const EMPTY_MARKERS = Object.freeze([])
 
 const pageCount = computed(() => pages.value.length)
 const flatComments = computed(() => flattenComments(props.comments))
-const pdfMarkers = computed(() => flatComments.value
-  .map((comment) => ({ comment, target: getPdfAnnotationTarget(comment) }))
-  .filter((item) => item.target))
+const pdfMarkersByPage = computed(() => {
+  const map = new Map()
+  for (const comment of flatComments.value) {
+    const target = getPdfAnnotationTarget(comment)
+    if (!target) continue
+    let list = map.get(target.page)
+    if (!list) {
+      list = []
+      map.set(target.page, list)
+    }
+    list.push({ comment, target })
+  }
+  return map
+})
 
 function flattenComments(items) {
   const flat = []
@@ -215,19 +228,41 @@ async function loadPdf() {
       return
     }
     pdfDoc.value = doc
+    const token = ++renderToken
+    const availableWidth = getAvailablePageWidth()
+    lastLayoutWidth = availableWidth
+
+    // Fetch only page 1 up front for the default aspect ratio so large PDFs
+    // open immediately; remaining pages hydrate lazily as they enter the window.
+    let defaultBaseWidth = 612
+    let defaultBaseHeight = 792
+    if (doc.numPages > 0) {
+      const firstPage = await doc.getPage(1)
+      if (token !== renderToken || loadingTask !== task) return
+      const firstViewport = firstPage.getViewport({ scale: 1 })
+      if (firstViewport.width > 0 && firstViewport.height > 0) {
+        defaultBaseWidth = firstViewport.width
+        defaultBaseHeight = firstViewport.height
+      }
+    }
+    const defaultScale = availableWidth / defaultBaseWidth
+    const defaultCssWidth = defaultBaseWidth * defaultScale
+    const defaultCssHeight = defaultBaseHeight * defaultScale
+
     pages.value = Array.from({ length: doc.numPages }, (_, index) => ({
       pageNumber: index + 1,
-      cssWidth: 0,
-      cssHeight: 0,
+      baseWidth: defaultBaseWidth,
+      baseHeight: defaultBaseHeight,
+      dimensionsHydrated: index === 0,
+      cssWidth: defaultCssWidth,
+      cssHeight: defaultCssHeight,
       rendered: false,
+      renderedScale: 0,
     }))
     props.onLoaded?.({ pageCount: doc.numPages })
-    const token = ++renderToken
-    await preparePageLayouts(doc, getAvailablePageWidth(), token)
-    if (token !== renderToken) return
-    await nextTick()
     loading.value = false
     await nextTick()
+    if (token !== renderToken) return
     cachePageOffsets()
     setupPageIntersectionObserver()
     setRenderedPageWindow([1])
@@ -245,22 +280,38 @@ async function loadPdf() {
   }
 }
 
-async function preparePageLayouts(doc, availableWidth, token) {
-  await Promise.all(pages.value.map(async page => {
-    const pdfPage = await doc.getPage(page.pageNumber)
-    if (token !== renderToken) return
-    const viewport = pdfPage.getViewport({ scale: 1 })
-    const cssScale = availableWidth / viewport.width
-    page.cssWidth = viewport.width * cssScale
-    page.cssHeight = viewport.height * cssScale
+function getTargetRenderScale(pageInfo) {
+  const outputScale = Math.max(1, Math.min(2, window.devicePixelRatio || 1))
+  const cssScale = pageInfo.baseWidth > 0 ? pageInfo.cssWidth / pageInfo.baseWidth : 1
+  return Math.round(cssScale * outputScale * 1000) / 1000
+}
+
+function updatePageLayoutSizes(availableWidth) {
+  lastLayoutWidth = availableWidth
+  for (const page of pages.value) {
+    const cssScale = page.baseWidth > 0 ? availableWidth / page.baseWidth : 1
+    page.cssWidth = page.baseWidth * cssScale
+    page.cssHeight = page.baseHeight * cssScale
     page.rendered = false
-  }))
+    page.renderedScale = 0
+  }
 }
 
 async function renderActivePages(token = renderToken) {
   const doc = pdfDoc.value
   if (!doc) return
-  await Promise.all([...renderedPageNumbers.value].map(pageNumber => renderPage(doc, pageNumber, token)))
+  const tasks = []
+  for (const pageNumber of renderedPageNumbers.value) {
+    const pageInfo = pages.value[pageNumber - 1]
+    const canvas = pageCanvasRefs.get(pageNumber)
+    if (!pageInfo || !canvas) continue
+    const targetScale = getTargetRenderScale(pageInfo)
+    if (pageInfo.rendered && pageInfo.renderedScale === targetScale && canvas.width > 0) {
+      continue
+    }
+    tasks.push(renderPage(doc, pageNumber, token))
+  }
+  await Promise.all(tasks)
 }
 
 async function renderPage(doc, pageNumber, token) {
@@ -268,15 +319,50 @@ async function renderPage(doc, pageNumber, token) {
   const pageInfo = pages.value[pageNumber - 1]
   if (!canvas || !pageInfo || token !== renderToken || !shouldRenderPage(pageNumber)) return
 
+  const previousTask = pageRenderTasks.get(pageNumber)
+  if (previousTask) {
+    previousTask.cancel?.()
+    pageRenderTasks.delete(pageNumber)
+  }
+
   const page = await doc.getPage(pageNumber)
   if (token !== renderToken || !shouldRenderPage(pageNumber)) return
 
   const baseViewport = page.getViewport({ scale: 1 })
-  const cssScale = pageInfo.cssWidth / baseViewport.width
+  if (!pageInfo.dimensionsHydrated && baseViewport.width > 0 && baseViewport.height > 0) {
+    const availableWidth = lastLayoutWidth || getAvailablePageWidth()
+    const hydratedScale = availableWidth / baseViewport.width
+    const nextCssWidth = baseViewport.width * hydratedScale
+    const nextCssHeight = baseViewport.height * hydratedScale
+    const sizeChanged = Math.abs(nextCssWidth - pageInfo.cssWidth) >= 1
+      || Math.abs(nextCssHeight - pageInfo.cssHeight) >= 1
+    pageInfo.baseWidth = baseViewport.width
+    pageInfo.baseHeight = baseViewport.height
+    pageInfo.dimensionsHydrated = true
+    if (sizeChanged) {
+      pageInfo.cssWidth = nextCssWidth
+      pageInfo.cssHeight = nextCssHeight
+      void nextTick(cachePageOffsets)
+    }
+  }
+
+  const cssScale = baseViewport.width > 0 ? pageInfo.cssWidth / baseViewport.width : 1
   const outputScale = Math.max(1, Math.min(2, window.devicePixelRatio || 1))
+  const targetScale = Math.round(cssScale * outputScale * 1000) / 1000
+  if (pageInfo.rendered && pageInfo.renderedScale === targetScale && canvas.width > 0) {
+    return
+  }
+
+  const inFlight = pageRenderTasks.get(pageNumber)
+  if (inFlight) {
+    inFlight.cancel?.()
+    pageRenderTasks.delete(pageNumber)
+  }
+
   const displayViewport = page.getViewport({ scale: cssScale })
   const renderViewport = page.getViewport({ scale: cssScale * outputScale })
   pageInfo.rendered = false
+  pageInfo.renderedScale = 0
 
   canvas.width = Math.floor(renderViewport.width)
   canvas.height = Math.floor(renderViewport.height)
@@ -299,6 +385,7 @@ async function renderPage(doc, pageNumber, token) {
   }
   if (token !== renderToken || !shouldRenderPage(pageNumber)) return
   pageInfo.rendered = true
+  pageInfo.renderedScale = targetScale
   syncOverlayCanvas(pageNumber)
 
   if (focusedPage.value === pageNumber && focusedAnnotationData.value) {
@@ -325,6 +412,11 @@ function setRenderedPageWindow(pageNumbers) {
     if (next.has(pageNumber)) continue
     pageRenderTasks.get(pageNumber)?.cancel?.()
     pageRenderTasks.delete(pageNumber)
+    const pageInfo = pages.value[pageNumber - 1]
+    if (pageInfo) {
+      pageInfo.rendered = false
+      pageInfo.renderedScale = 0
+    }
     releaseCanvas(pageCanvasRefs.get(pageNumber))
     releaseCanvas(annotationCanvasRefs.get(pageNumber))
     releaseCanvas(previewCanvasRefs.get(pageNumber))
@@ -386,12 +478,14 @@ function scheduleRerender() {
   resizeTimer = window.setTimeout(async () => {
     const doc = pdfDoc.value
     if (!doc) return
+    const nextWidth = getAvailablePageWidth()
+    if (lastLayoutWidth > 0 && Math.abs(nextWidth - lastLayoutWidth) < 1) return
     const token = ++renderToken
     for (const task of pageRenderTasks.values()) task.cancel?.()
     pageRenderTasks.clear()
-    await preparePageLayouts(doc, getAvailablePageWidth(), token)
-    if (token !== renderToken) return
+    updatePageLayoutSizes(nextWidth)
     await nextTick()
+    if (token !== renderToken) return
     cachePageOffsets()
     await renderActivePages(token)
   }, 120)
@@ -518,7 +612,7 @@ function clearPreviewCanvases() {
 }
 
 function markersForPage(pageNumber) {
-  return pdfMarkers.value.filter((marker) => marker.target.page === pageNumber)
+  return pdfMarkersByPage.value.get(pageNumber) || EMPTY_MARKERS
 }
 
 function markerStyle(marker) {

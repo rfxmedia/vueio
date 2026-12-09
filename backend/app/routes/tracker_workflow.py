@@ -21,20 +21,18 @@ from app.services.horizons.trackers import _serialize_horizon_versions_by_shot
 from app.services.horizons_fresh import (
     SHOT_STATUS_ORDER,
     create_horizon_tracker,
-    can_access_horizon_shot_version_id,
     ensure_horizon_project_runtime_dir,
     get_horizon_shot_by_ref,
     get_horizon_tracker_by_ref,
     get_horizon_tracker_for_share,
     get_horizon_shot_assignee_ids,
+    is_restricted_horizon_artist,
     list_visible_horizon_shots,
     refresh_horizon_tracker_stats_cache,
     require_horizon_user_workspace_path,
     require_horizon_project_access,
     require_horizon_shot_view_access,
     require_horizon_tracker_view_access,
-    serialize_horizon_shot_assignee,
-    serialize_horizon_shot_assignees,
     touch_horizon_project,
 )
 from app.services.horizons.version_publication import (
@@ -46,13 +44,18 @@ from app.services.horizons.version_publication import (
     version_media_is_publishable,
 )
 from app.services.horizons.projects import require_horizon_project_writable
-from app.services.horizons.team import apply_horizon_assignee_changes
+from app.services.horizons.team import (
+    _horizon_shot_assignment_clause,
+    _subject_candidates_for_user,
+    apply_horizon_assignee_changes,
+    serialize_horizon_shot_assignments,
+)
 from app.services.horizon_pages import get_horizon_page_by_ref, page_allows_tracker
 from app.services.shot_commands import ShotCommandActor, ShotCommandContext, ShotCommandResult, ShotCommandService
 from app.services.media_pipeline import trigger_auto_hls_package
 from app.services.project_permissions import make_project_path_smb_mutable
 from app.services.share_access import validate_share
-from app.services.uploads import write_bounded_upload
+from app.services.uploads import write_bounded_upload_sync
 from app.services.scrub_sprites import queue_scrub_sprites_for_assets
 from app.services.trackers import queue_thumbnail_warmup_for_paths
 from app.services.tracker_downloads import build_tracker_latest_versions_zip, start_tracker_latest_versions_zip_job
@@ -263,32 +266,39 @@ def _safe_name(value: str | None, fallback: str) -> str:
     return safe_value or fallback
 
 
-def _serialize_horizon_shot(db: Session, shot: HorizonShot) -> dict:
+def _serialize_horizon_shots(db: Session, shots: list[HorizonShot]) -> list[dict]:
+    if not shots:
+        return []
     # The same version and extras payload as the tracker, so a saved shot keeps its extras.
-    versions_by_shot, extras_by_shot = _serialize_horizon_versions_by_shot(db, shot.project_id, [shot])
+    project_id = shots[0].project_id
+    assignments = serialize_horizon_shot_assignments(db, shots)
+    versions_by_shot, extras_by_shot = _serialize_horizon_versions_by_shot(db, project_id, shots)
+    return [
+        {
+            'id': shot.id,
+            'shot_id': shot.shot_code,
+            'shot_code': shot.shot_code,
+            'description': shot.description,
+            'status': shot.status,
+            'category': shot.category,
+            'tag': shot.category,
+            **assignments[shot.id],
+            'latest_version_label': shot.latest_version_label,
+            'latest_media_asset_id': shot.latest_media_asset_id,
+            'archived_at': shot.archived_at,
+            'archived_by': shot.archived_by,
+            'archive_reason': shot.archive_reason,
+            'versions': versions_by_shot.get(shot.id, []),
+            'extras': extras_by_shot.get(shot.id, []),
+            'created_at': shot.created_at,
+            'updated_at': shot.updated_at,
+        }
+        for shot in shots
+    ]
 
-    return {
-        'id': shot.id,
-        'shot_id': shot.shot_code,
-        'shot_code': shot.shot_code,
-        'description': shot.description,
-        'status': shot.status,
-        'category': shot.category,
-        'tag': shot.category,
-        'assignee_user_ids': get_horizon_shot_assignee_ids(shot),
-        'assignees': serialize_horizon_shot_assignees(shot),
-        'assignee_user_id': shot.assignee_user_id,
-        'assignee': serialize_horizon_shot_assignee(shot),
-        'latest_version_label': shot.latest_version_label,
-        'latest_media_asset_id': shot.latest_media_asset_id,
-        'archived_at': shot.archived_at,
-        'archived_by': shot.archived_by,
-        'archive_reason': shot.archive_reason,
-        'versions': versions_by_shot.get(shot.id, []),
-        'extras': extras_by_shot.get(shot.id, []),
-        'created_at': shot.created_at,
-        'updated_at': shot.updated_at,
-    }
+
+def _serialize_horizon_shot(db: Session, shot: HorizonShot) -> dict:
+    return _serialize_horizon_shots(db, [shot])[0]
 
 
 ROLE_RANK = {'viewer': 1, 'editor': 2, 'owner': 3, 'admin': 4}
@@ -355,9 +365,20 @@ def _shot_command_context(
     )
 
 
-def _apply_shot_command_result(db: Session, result: ShotCommandResult, *, project_id: str) -> None:
+def _apply_shot_command_result(
+    db: Session,
+    result: ShotCommandResult,
+    *,
+    project_id: str,
+    recompute_duration: bool = True,
+) -> None:
     for tracker_id in result.stats_dirty_tracker_ids:
-        refresh_horizon_tracker_stats_cache(db, get_horizon_tracker_by_ref(db, project_id, tracker_id), commit=False)
+        refresh_horizon_tracker_stats_cache(
+            db,
+            get_horizon_tracker_by_ref(db, project_id, tracker_id),
+            commit=False,
+            recompute_duration=recompute_duration,
+        )
     db.commit()
     if result.queued_media_paths:
         executor.submit(_queue_bulk_hls_packages, list(result.queued_media_paths), project_id)
@@ -435,7 +456,7 @@ def bulk_import_shots(project_id: str, tracker_name: str, data: BulkShotImport, 
     tracker = get_horizon_tracker_by_ref(db, project_id, tracker_name)
     ctx = _shot_command_context(project_id=project_id, tracker=tracker, access_role=access_role, user=user, auth_mode=auth_mode)
     result = ShotCommandService(db).bulk_import_shots(ctx, data.files, created_by=user.get('id') or user.get('username'))
-    imported_shots = [_serialize_horizon_shot(db, shot) for shot in result.shots]
+    imported_shots = _serialize_horizon_shots(db, result.shots)
     _apply_shot_command_result(db, result, project_id=project_id)
     return {'imported': len(imported_shots), 'shots': imported_shots}
 
@@ -612,7 +633,8 @@ def update_shot_in_tracker(project_id: str, tracker_name: str, shot_id: str, dat
         )
         result.extend(appended)
         db.refresh(shot)
-    _apply_shot_command_result(db, result, project_id=project_id)
+    media_changed = data.versions is not None or bool(data.file_path)
+    _apply_shot_command_result(db, result, project_id=project_id, recompute_duration=media_changed)
 
     return _serialize_horizon_shot(db, shot)
 
@@ -656,7 +678,7 @@ def delete_tracker_tag(project_id: str, tracker_ref: str, data: TrackerTagDelete
 
 
 @router.post('/api/projects/{project_id}/trackers/{tracker_name}/shots/{shot_id}/brief/upload', deprecated=True, summary='Upload a shot brief file')
-async def upload_shot_brief(project_id: str, tracker_name: str, shot_id: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), file: UploadFile = File(...), db: Session = Depends(get_db)):
+def upload_shot_brief(project_id: str, tracker_name: str, shot_id: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), file: UploadFile = File(...), db: Session = Depends(get_db)):
     """Save a brief file for a shot in the project folder.
 
     `tracker_name` is the tracker id or name; `shot_id` is the shot id or code.
@@ -688,7 +710,7 @@ async def upload_shot_brief(project_id: str, tracker_name: str, shot_id: str, vu
     temp_path = target_file.with_suffix('.tmp')
     bytes_written = 0
     try:
-        bytes_written = await write_bounded_upload(file, temp_path, root_dir=project_dir)
+        bytes_written = write_bounded_upload_sync(file, temp_path, root_dir=project_dir)
         os.replace(temp_path, target_file)
         make_project_path_smb_mutable(target_file)
     except HTTPException:
@@ -738,7 +760,7 @@ def bulk_update_shot_statuses(project_id: str, tracker_name: str, data: BulkShot
     tracker = get_horizon_tracker_by_ref(db, project_id, tracker_name)
     ctx = _shot_command_context(project_id=project_id, tracker=tracker, access_role=access_role, user=user, auth_mode=auth_mode)
     result = ShotCommandService(db).bulk_update_shots(ctx, data.shot_ids, fields_set={'status'}, status=data.status, event_type='status_changed_bulk')
-    _apply_shot_command_result(db, result, project_id=project_id)
+    _apply_shot_command_result(db, result, project_id=project_id, recompute_duration=False)
     return {
         'status': 'updated',
         'updated': result.response_hint['updated'],
@@ -788,7 +810,7 @@ def bulk_update_tracker_shots(project_id: str, tracker_name: str, data: BulkShot
         add_assignee_user_ids=(data.add_assignee_user_ids or []) if changes_assignees else None,
         remove_assignee_user_ids=(data.remove_assignee_user_ids or []) if changes_assignees else None,
     )
-    _apply_shot_command_result(db, result, project_id=project_id)
+    _apply_shot_command_result(db, result, project_id=project_id, recompute_duration=False)
     return {
         'status': 'updated',
         'updated': result.response_hint['updated'],
@@ -853,7 +875,7 @@ def _bulk_set_tracker_shots_archived(
         'status': result.response_hint['status'],
         'updated': result.response_hint['updated'],
         'unchanged': result.response_hint['unchanged'],
-        'shots': [_serialize_horizon_shot(db, shot) for shot in result.shots],
+        'shots': _serialize_horizon_shots(db, result.shots),
     }
 
 
@@ -1033,23 +1055,28 @@ def _require_package_job_access(
                 access_role=access_role,
             )
         if version_ids:
-            scoped_version_count = (
-                db.query(HorizonShotVersion)
-                .filter(HorizonShotVersion.id.in_(version_ids))
-                .filter(HorizonShotVersion.project_id == job.project_id)
-                .filter(HorizonShotVersion.tracker_id == tracker_id)
-                .count()
-            )
-            if scoped_version_count != len(version_ids) or any(
-                not can_access_horizon_shot_version_id(
-                    db,
-                    job.project_id,
-                    version_id,
-                    user=user,
-                    access_role=access_role,
-                )
-                for version_id in version_ids
-            ):
+            version_id_list = sorted(version_ids)
+            restricted = is_restricted_horizon_artist(user, access_role)
+            subject_ids = {value for _stype, value in _subject_candidates_for_user(user)} if restricted else set()
+            accessible_count = 0
+            if not restricted or subject_ids:
+                chunk_size = 500
+                for start in range(0, len(version_id_list), chunk_size):
+                    chunk = version_id_list[start:start + chunk_size]
+                    query = (
+                        db.query(HorizonShotVersion.id)
+                        .filter(HorizonShotVersion.id.in_(chunk))
+                        .filter(HorizonShotVersion.project_id == job.project_id)
+                        .filter(HorizonShotVersion.tracker_id == tracker_id)
+                    )
+                    if restricted:
+                        query = (
+                            query.join(HorizonShot, HorizonShot.id == HorizonShotVersion.shot_id)
+                            .filter(HorizonShot.project_id == job.project_id)
+                            .filter(_horizon_shot_assignment_clause(subject_ids))
+                        )
+                    accessible_count += query.count()
+            if accessible_count != len(version_id_list):
                 raise HTTPException(
                     status_code=409,
                     detail='This package contains a version you can no longer access. Request a new download.',
@@ -1350,7 +1377,7 @@ def update_version_publication(
             created_at=now,
         )
         if previous_shot_status is not None:
-            refresh_horizon_tracker_stats_cache(db, tracker, commit=False)
+            refresh_horizon_tracker_stats_cache(db, tracker, commit=False, recompute_duration=False)
         db.commit()
 
     return {

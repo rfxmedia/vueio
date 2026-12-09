@@ -4,10 +4,10 @@ import json
 import time
 from typing import List, Optional
 
-from fastapi import APIRouter, Cookie, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Cookie, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session, defer
 
 from app.db import get_db
@@ -15,9 +15,18 @@ from app.services.annotation_shapes import AnnotationShape, render_annotation_sh
 from app.services.model_annotations import MAX_ANNOTATION_TARGET_LENGTH, validate_annotation_target
 from app.config import get_settings
 from app.limiter import enforce_rate_limit
-from app.models import Comment
+from app.models import Comment, HorizonShot, HorizonShotExtra, HorizonShotExtraFile, HorizonShotVersion, MediaAsset
 from app.services.auth import get_request_agent_identity, get_request_user, get_user_from_session
-from app.services.media import is_image, is_video
+from app.services.file_access import require_user_file_browser_read_access
+from app.services.horizons.media import _list_visible_horizon_media_asset_ids, can_access_horizon_media_asset_id
+from app.services.horizons.team import _horizon_shot_assignment_clause, _subject_candidates_for_user
+from app.services.horizons.version_publication import version_is_published
+from app.services.horizons_fresh import get_horizon_tracker_for_share, is_restricted_horizon_artist, require_horizon_project_access
+from app.services.horizon_pages import get_horizon_page_by_ref, page_allows_media_asset
+from app.services.media import get_safe_path, is_image, is_video
+from app.services.project_access import require_project_auth
+from app.services.project_links import linked_virtual_paths_for_source
+from app.services.projects import load_project_links
 from app.services.user_access import is_admin_user
 from app.services.comment_visuals import (
     build_comment_visual_context,
@@ -34,12 +43,15 @@ from app.services.comments import (
     COMMENT_SHARE_TYPES,
     CommentTargetIdentity,
     CommentTargetRefs,
+    _is_horizons_project,
     attach_uploaded_files,
     build_comment_record_fields,
     build_comment_target_filter,
+    comment_annotation_url,
     comment_scope_filter,
     can_delete_any_comment,
     comment_author_id,
+    count_comments_for_targets,
     default_comment_path,
     is_comment_author,
     preserve_comment_attachments,
@@ -58,7 +70,13 @@ from app.services.comments import (
     serialize_comment_write_response,
     validate_comment_reference_limits,
 )
-from app.services.share_access import validate_share
+from app.services.share_access import (
+    _path_within_shared_root,
+    is_horizons_share_project,
+    normalize_virtual_path,
+    resolve_shared_media_target,
+    validate_share,
+)
 from app.services.media_serving import DownloadAuditSpec, media_target, serve_download, serve_file
 from app.services.tracker_events import build_tracker_event_actor, lock_tracker_for_comment_target, record_comment_tracker_event
 from app.services.upload_payloads import validate_png_data_url
@@ -154,14 +172,73 @@ def get_comment_visual_context(comment_id: int, vueio_session: str | None = Cook
     }
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    for raw_tag in if_none_match.split(','):
+        candidate = raw_tag.strip()
+        if candidate == '*':
+            return True
+        if candidate.startswith('W/'):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
+
+
 @router.get('/api/comments/{comment_id}/annotation.png', summary='Get a comment drawing')
-def get_comment_annotation_png(comment_id: int, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+def get_comment_annotation_png(
+    comment_id: int,
+    request: Request,
+    share_id: str | None = None,
+    share_token: str | None = None,
+    vueio_session: str | None = Cookie(None),
+    x_vueio_agent_key: str | None = Header(None),
+    db: Session = Depends(get_db),
+):
     """Return the drawing of a comment as a transparent PNG image.
 
     Returns 404 when the comment has no drawing.
     """
-    output =write_annotation_png(_visual_context(comment_id, vueio_session, x_vueio_agent_key, db)['comment'])
-    return FileResponse(output, media_type='image/png', headers={'Cache-Control': 'private, max-age=3600'})
+    comment = db.query(Comment).filter(Comment.id == comment_id).first()
+    if comment is None:
+        raise HTTPException(status_code=404, detail='Comment not found')
+    access_path = resolve_comment_canonical_path(comment, db)
+    if share_id:
+        _user, share, _effective_project_id = require_comment_access(
+            access_path,
+            share_id,
+            share_token,
+            vueio_session,
+            db,
+            get_user_from_session,
+            project_id=comment.project_id,
+            horizons_media_asset_id=comment.horizons_media_asset_id,
+            horizons_shot_version_id=comment.horizons_shot_version_id,
+            known_user=None,
+        )
+        if comment.project_id is not None and share.project_id != comment.project_id:
+            raise HTTPException(status_code=403, detail='Access denied')
+    else:
+        user, _auth_mode = get_request_user(vueio_session, x_vueio_agent_key)
+        require_comment_access(
+            access_path,
+            None,
+            None,
+            vueio_session,
+            db,
+            get_user_from_session,
+            project_id=comment.project_id,
+            horizons_media_asset_id=comment.horizons_media_asset_id,
+            horizons_shot_version_id=comment.horizons_shot_version_id,
+            known_user=user,
+        )
+    output = write_annotation_png(comment)
+    etag = f'"{output.stem}"'
+    headers = {'ETag': etag, 'Cache-Control': 'private, max-age=86400'}
+    if _etag_matches(request.headers.get('if-none-match'), etag):
+        return Response(status_code=304, headers=headers)
+    return FileResponse(output, media_type='image/png', headers=headers)
 
 
 @router.get('/api/comments/{comment_id}/frame.jpg', summary='Get the frame of a comment')
@@ -271,74 +348,273 @@ def _build_target_refs(*, horizons_media_asset_id: str | None = None, horizons_s
     )
 
 
-def _resolve_list_scope(targets: list[CommentBatchTarget], *, project_id: str | None, share_id: str | None, share_token: str | None, vueio_session: str | None, db: Session):
-    user = get_user_from_session(vueio_session)
-    share = None
+def _filter_shared_horizons_targets(
+    share,
+    targets: list[CommentBatchTarget],
+    db: Session,
+) -> list[CommentBatchTarget]:
+    project_id = share.project_id
+    version_ids = sorted({t.horizons_shot_version_id for t in targets if t.horizons_shot_version_id})
+    versions_by_id = {
+        version.id: version
+        for version in (
+            db.query(HorizonShotVersion)
+            .filter(HorizonShotVersion.project_id == project_id)
+            .filter(HorizonShotVersion.id.in_(version_ids))
+            .all()
+        )
+    } if version_ids else {}
+
+    all_asset_ids = sorted({
+        asset_id
+        for asset_id in (
+            *(t.horizons_media_asset_id for t in targets if t.horizons_media_asset_id),
+            *(v.media_asset_id for v in versions_by_id.values() if v.media_asset_id),
+        )
+        if asset_id
+    })
+    assets_by_id = {
+        asset.id: asset
+        for asset in (
+            db.query(MediaAsset)
+            .filter(MediaAsset.project_id == project_id)
+            .filter(MediaAsset.id.in_(all_asset_ids))
+            .all()
+        )
+    } if all_asset_ids else {}
+
+    asset_only_ids = sorted({
+        t.horizons_media_asset_id
+        for t in targets
+        if t.horizons_media_asset_id and not t.horizons_shot_version_id and t.horizons_media_asset_id in assets_by_id
+    })
+    versions_by_asset: dict[str, list[HorizonShotVersion]] = {}
+    extras_by_asset: dict[str, list[tuple[HorizonShotExtra, HorizonShotVersion]]] = {}
+    if asset_only_ids and share.share_type in {'project', 'project-folder', 'project-file', 'tracker', 'page'}:
+        for version in (
+            db.query(HorizonShotVersion)
+            .filter(HorizonShotVersion.project_id == project_id)
+            .filter(HorizonShotVersion.media_asset_id.in_(asset_only_ids))
+            .all()
+        ):
+            versions_by_asset.setdefault(version.media_asset_id, []).append(version)
+        for extra_file, extra, version in (
+            db.query(HorizonShotExtraFile, HorizonShotExtra, HorizonShotVersion)
+            .join(HorizonShotExtra, HorizonShotExtra.id == HorizonShotExtraFile.extra_id)
+            .join(HorizonShotVersion, HorizonShotVersion.id == HorizonShotExtraFile.version_id)
+            .filter(HorizonShotExtraFile.project_id == project_id)
+            .filter(HorizonShotExtraFile.media_asset_id.in_(asset_only_ids))
+            .all()
+        ):
+            extras_by_asset.setdefault(extra_file.media_asset_id, []).append((extra, version))
+
+    shared_path = normalize_virtual_path(share.path, allow_empty=True, field_name='shared root')
+    shared_tracker = get_horizon_tracker_for_share(db, share) if share.share_type == 'tracker' else None
+    shared_page = get_horizon_page_by_ref(db, project_id, share.page_id or '') if share.share_type == 'page' else None
+    project_links = (
+        load_project_links(project_id).get('links', [])
+        if any(asset.storage_scope == 'media_root' for asset in assets_by_id.values())
+        else None
+    )
+
+    allowed_targets: list[CommentBatchTarget] = []
+    for target in targets:
+        if not target.horizons_shot_version_id and not target.horizons_media_asset_id:
+            try:
+                resolve_shared_media_target(share, target.path, db=db)
+                allowed_targets.append(target)
+            except HTTPException:
+                continue
+            continue
+
+        shared_version = None
+        asset = None
+        if target.horizons_shot_version_id:
+            shared_version = versions_by_id.get(target.horizons_shot_version_id)
+            if shared_version is None or not shared_version.media_asset_id:
+                continue
+            asset = assets_by_id.get(shared_version.media_asset_id)
+            if target.horizons_media_asset_id and target.horizons_media_asset_id != shared_version.media_asset_id:
+                continue
+        elif target.horizons_media_asset_id:
+            asset = assets_by_id.get(target.horizons_media_asset_id)
+
+        if asset is None:
+            continue
+        normalized_asset_path = str(asset.file_path or '').strip().strip('/')
+        if not normalized_asset_path:
+            continue
+
+        extra_versions: list[HorizonShotVersion] = []
+        if share.share_type in {'project', 'project-folder', 'project-file', 'tracker', 'page'}:
+            if target.horizons_shot_version_id:
+                if shared_version is None or not version_is_published(shared_version):
+                    continue
+            else:
+                asset_versions = versions_by_asset.get(asset.id, [])
+                extra_uses = extras_by_asset.get(asset.id, [])
+                extra_versions = [
+                    version for extra, version in extra_uses
+                    if extra.client_visible and version_is_published(version)
+                ]
+                published_plate = any(version_is_published(version) for version in asset_versions)
+                if extra_uses and not extra_versions and not published_plate:
+                    continue
+                if asset_versions and not published_plate and not extra_versions:
+                    continue
+
+        asset_virtual_paths = (
+            linked_virtual_paths_for_source(project_links or [], asset.file_path)
+            if asset.storage_scope == 'media_root'
+            else [normalized_asset_path]
+        )
+        if share.share_type in {'file', 'project-file'} and shared_path and shared_path not in asset_virtual_paths:
+            continue
+        if share.share_type in {'folder', 'project-folder'} and shared_path and not any(
+            _path_within_shared_root(shared_path, virtual_path) for virtual_path in asset_virtual_paths
+        ):
+            continue
+        if share.share_type == 'tracker':
+            if not target.horizons_shot_version_id:
+                if not any(version.tracker_id == shared_tracker.id for version in extra_versions):
+                    continue
+            elif shared_version is None or shared_version.tracker_id != shared_tracker.id:
+                continue
+        if share.share_type == 'page':
+            candidates = [shared_version] if target.horizons_shot_version_id else [*extra_versions, None]
+            if not any(page_allows_media_asset(db, shared_page, asset, candidate) for candidate in candidates):
+                continue
+
+        allowed_targets.append(target)
+
+    return allowed_targets
+
+
+def _resolve_list_scope(
+    targets: list[CommentBatchTarget],
+    *,
+    project_id: str | None,
+    share_id: str | None,
+    share_token: str | None,
+    vueio_session: str | None,
+    db: Session,
+):
     effective_project_id = project_id
-    allowed_targets = list(targets)
     if share_id:
         share = validate_share(share_id, None, db, COMMENT_SHARE_TYPES, share_token=share_token, track_access=False)
         effective_project_id = share.project_id or effective_project_id
-    elif effective_project_id:
-        first = targets[0] if targets else None
-        require_comment_access(
-            first.path if first else '',
-            None,
-            None,
-            vueio_session,
-            db,
-            get_user_from_session,
-            project_id=effective_project_id,
-            horizons_media_asset_id=first.horizons_media_asset_id if first else None,
-            horizons_shot_version_id=first.horizons_shot_version_id if first else None,
-        )
-    elif not user:
+        if share.project_id and is_horizons_share_project(share):
+            return _filter_shared_horizons_targets(share, targets, db), effective_project_id
+        if share.share_type == 'folder':
+            shared_path = normalize_virtual_path(share.path, allow_empty=True, field_name='shared root')
+            allowed_targets = []
+            for target in targets:
+                try:
+                    candidate = normalize_virtual_path(target.path, allow_empty=False, field_name='path')
+                    if shared_path and not _path_within_shared_root(shared_path, candidate):
+                        continue
+                    if not get_safe_path(candidate).exists():
+                        continue
+                    allowed_targets.append(target)
+                except HTTPException:
+                    continue
+            return allowed_targets, effective_project_id
+        allowed_targets = []
+        for target in targets:
+            try:
+                resolve_shared_media_target(share, target.path, db=db)
+                allowed_targets.append(target)
+            except HTTPException:
+                continue
+        return allowed_targets, effective_project_id
+
+    user = get_user_from_session(vueio_session)
+    if effective_project_id:
+        if _is_horizons_project(db, effective_project_id):
+            if not user:
+                raise HTTPException(status_code=401, detail='Authentication required')
+            _project, access_role = require_horizon_project_access(
+                db,
+                effective_project_id,
+                user,
+                auth_mode='session',
+                required_role='viewer',
+            )
+            version_ids = sorted({t.horizons_shot_version_id for t in targets if t.horizons_shot_version_id})
+            asset_ids = sorted({t.horizons_media_asset_id for t in targets if t.horizons_media_asset_id})
+            if not is_restricted_horizon_artist(user, access_role):
+                valid_version_ids = {
+                    vid for (vid,) in (
+                        db.query(HorizonShotVersion.id)
+                        .filter(HorizonShotVersion.project_id == effective_project_id)
+                        .filter(HorizonShotVersion.id.in_(version_ids))
+                        .all()
+                    )
+                } if version_ids else set()
+                valid_asset_ids = {
+                    aid for (aid,) in (
+                        db.query(MediaAsset.id)
+                        .filter(MediaAsset.project_id == effective_project_id)
+                        .filter(MediaAsset.id.in_(asset_ids))
+                        .all()
+                    )
+                } if asset_ids else set()
+                allowed_targets = [
+                    target for target in targets
+                    if (not target.horizons_shot_version_id or target.horizons_shot_version_id in valid_version_ids)
+                    and (not target.horizons_media_asset_id or target.horizons_media_asset_id in valid_asset_ids)
+                ]
+                return allowed_targets, effective_project_id
+
+            subject_ids = {value for _stype, value in _subject_candidates_for_user(user)}
+            allowed_version_ids = {
+                vid for (vid,) in (
+                    db.query(HorizonShotVersion.id)
+                    .join(HorizonShot, HorizonShot.id == HorizonShotVersion.shot_id)
+                    .filter(HorizonShotVersion.project_id == effective_project_id)
+                    .filter(HorizonShotVersion.id.in_(version_ids))
+                    .filter(HorizonShot.project_id == effective_project_id)
+                    .filter(_horizon_shot_assignment_clause(subject_ids))
+                    .all()
+                )
+            } if (version_ids and subject_ids) else set()
+            allowed_asset_ids: set[str] = set()
+            if asset_ids:
+                visible_assets = _list_visible_horizon_media_asset_ids(
+                    db,
+                    effective_project_id,
+                    user=user,
+                    access_role=access_role,
+                ) or set()
+                allowed_asset_ids.update(aid for aid in asset_ids if aid in visible_assets)
+                for aid in asset_ids:
+                    if aid not in allowed_asset_ids and can_access_horizon_media_asset_id(
+                        db,
+                        effective_project_id,
+                        aid,
+                        user=user,
+                        access_role=access_role,
+                    ):
+                        allowed_asset_ids.add(aid)
+            allowed_targets = [
+                target for target in targets
+                if (not target.horizons_shot_version_id or target.horizons_shot_version_id in allowed_version_ids)
+                and (not target.horizons_media_asset_id or target.horizons_media_asset_id in allowed_asset_ids)
+            ]
+            return allowed_targets, effective_project_id
+
+        require_project_auth(effective_project_id, vueio_session)
+        return list(targets), effective_project_id
+
+    if not user:
         raise HTTPException(status_code=401, detail='Authentication required')
-
-    if share:
-        allowed_targets = []
-        for target in targets:
-            try:
-                require_comment_access(
-                    target.path,
-                    share_id,
-                    share_token,
-                    vueio_session,
-                    db,
-                    get_user_from_session,
-                    horizons_media_asset_id=target.horizons_media_asset_id,
-                    horizons_shot_version_id=target.horizons_shot_version_id,
-                )
-                allowed_targets.append(target)
-            except HTTPException:
-                continue
-    elif effective_project_id:
-        allowed_targets = []
-        for target in targets:
-            try:
-                require_comment_access(
-                    target.path,
-                    None,
-                    None,
-                    vueio_session,
-                    db,
-                    get_user_from_session,
-                    project_id=effective_project_id,
-                    horizons_media_asset_id=target.horizons_media_asset_id,
-                    horizons_shot_version_id=target.horizons_shot_version_id,
-                )
-                allowed_targets.append(target)
-            except HTTPException:
-                continue
-    else:
-        allowed_targets = []
-        for target in targets:
-            try:
-                require_comment_access(target.path, None, None, vueio_session, db, get_user_from_session, project_id=None)
-                allowed_targets.append(target)
-            except HTTPException:
-                continue
-
+    allowed_targets = []
+    for target in targets:
+        try:
+            require_user_file_browser_read_access(user, target.path)
+            allowed_targets.append(target)
+        except HTTPException:
+            continue
     return allowed_targets, effective_project_id
 
 
@@ -358,7 +634,7 @@ def _preview_text_from_comments(comments: list[Comment]) -> str:
         text_part = str(comment.text or '').strip()
         if text_part:
             parts.append(text_part)
-        elif comment.annotation_data:
+        elif getattr(comment, '_has_annotation', False):
             parts.append('Drawing annotation')
 
     if not parts:
@@ -406,27 +682,31 @@ def _filter_batch_targets(batch: CommentBatchRequest, *, project_id: str | None,
     return allowed_targets, effective_project_id
 
 
+def _build_batch_target_inputs(targets: list[CommentBatchTarget]) -> list[dict]:
+    return [
+        {
+            'path': target.path,
+            'refs': _build_target_refs(
+                horizons_media_asset_id=target.horizons_media_asset_id,
+                horizons_shot_version_id=target.horizons_shot_version_id,
+            ) or CommentTargetRefs(),
+        }
+        for target in targets
+    ]
+
+
 def _build_batch_grouped_comments(targets: list[CommentBatchTarget], *, project_id: str | None, db: Session):
     if not targets:
         return []
     return load_comments_for_targets(
-        [
-            {
-                'path': target.path,
-                'refs': _build_target_refs(
-                    horizons_media_asset_id=target.horizons_media_asset_id,
-                    horizons_shot_version_id=target.horizons_shot_version_id,
-                ) or CommentTargetRefs(),
-            }
-            for target in targets
-        ],
+        _build_batch_target_inputs(targets),
         db,
         project_id=project_id,
         include_media_data=False,
     )
 
 
-def _serialize_count_batch_items(targets: list[CommentBatchTarget], grouped_comments: list[list[Comment]]):
+def _serialize_count_batch_items(targets: list[CommentBatchTarget], counts: list[int]):
     return [
         {
             'path': target.path,
@@ -436,7 +716,7 @@ def _serialize_count_batch_items(targets: list[CommentBatchTarget], grouped_comm
                 horizons_media_asset_id=target.horizons_media_asset_id,
                 horizons_shot_version_id=target.horizons_shot_version_id,
             )),
-            'count': len(grouped_comments[index]),
+            'count': counts[index],
         }
         for index, target in enumerate(targets)
     ]
@@ -452,6 +732,7 @@ def _serialize_preview_batch_items(targets: list[CommentBatchTarget], grouped_co
                 horizons_media_asset_id=target.horizons_media_asset_id,
                 horizons_shot_version_id=target.horizons_shot_version_id,
             )),
+            'count': len(grouped_comments[index]),
             'preview': _preview_text_from_comments(grouped_comments[index]),
         }
         for index, target in enumerate(targets)
@@ -511,11 +792,19 @@ def get_comments(
             query = query.filter(or_(Comment.id.in_(roots), Comment.root_comment_id.in_(roots)))
         if not include_annotations:
             query = query.options(defer(Comment.annotation_data))
-        rows = query.add_columns(Comment.annotation_data.isnot(None)).order_by(Comment.id).offset(offset).limit(limit + 1).all()
+        rows = query.add_columns(
+            and_(Comment.annotation_data.isnot(None), Comment.annotation_data != '')
+        ).order_by(Comment.id).offset(offset).limit(limit + 1).all()
         page, size = [], 0
+        active_share_id = share_id if share else None
         for comment, has_annotation in rows[:limit]:
-            payload = serialize_comment(comment, include_references=not bool(share), include_annotations=include_annotations)
-            payload.update(has_annotation=has_annotation, annotation_url=comment_visual_url(comment.id, 'annotation.png') if has_annotation else None)
+            comment._has_annotation = bool(has_annotation)
+            payload = serialize_comment(
+                comment,
+                include_references=not bool(share),
+                include_annotations=include_annotations,
+                share_id=active_share_id,
+            )
             length = len(json.dumps(payload, ensure_ascii=False))
             if page and size + length > 48_000:
                 break
@@ -527,16 +816,16 @@ def get_comments(
         db,
         project_id=effective_project_id,
         target_refs_by_path={(path or '').strip().strip('/'): target_refs} if target_refs else None,
+        include_annotations=include_annotations,
     )
     comments = grouped.get((path or '').strip().strip('/'), [])
     comments = sorted(comments, key=lambda comment: (comment.timestamp or 0, comment.created_at or 0, comment.id))
-    result = serialize_comment_threads(comments, include_references=not bool(share))
-    if not include_annotations:
-        for root in result:
-            for comment in [root, *root.get('replies', [])]:
-                comment['has_annotation'] = bool(comment.pop('annotation_data', None))
-                comment['annotation_url'] = comment_visual_url(comment['id'], 'annotation.png') if comment['has_annotation'] else None
-    return result
+    return serialize_comment_threads(
+        comments,
+        include_references=not bool(share),
+        include_annotations=include_annotations,
+        share_id=share_id if share else None,
+    )
 
 
 @router.post('/api/comments', summary='Post a comment', openapi_extra={'x-mcp-tool': 'comment_post'})
@@ -641,7 +930,7 @@ def add_comment(request: Request, data: CommentCreate, share_id: str = None, sha
 
 
 @router.post('/api/comments/with-attachments', summary='Post a comment with attachments')
-async def add_comment_with_attachments(
+def add_comment_with_attachments(
     request: Request,
     path: str = Form('', description='The media file path. Optional when horizons_shot_version_id or horizons_media_asset_id is given.'),
     user_name: str = Form('', description='Ignored for signed-in people, who comment under their own name.'),
@@ -845,11 +1134,13 @@ def stream_comment_attachment(comment_id: int, attachment_id: str, request: Requ
             }),
         )
     is_audio = attachment and attachment.get('kind') == 'audio'
+    att_mime = attachment.get('mime') if isinstance(attachment, dict) else None
     return serve_file(
         media_target(full_path, transcode_key),
         db,
         range_header=request.headers.get('range'),
         enable_ranges=bool(is_audio),
+        media_type=att_mime,
     )
 
 
@@ -1054,8 +1345,12 @@ def get_comment_counts_batch(request: Request, batch: CommentBatchRequest, share
     if not targets:
         return {'items': []}
 
-    grouped_comments = _build_batch_grouped_comments(targets, project_id=effective_project_id, db=db)
-    return {'items': _serialize_count_batch_items(targets, grouped_comments)}
+    counts = count_comments_for_targets(
+        _build_batch_target_inputs(targets),
+        db,
+        project_id=effective_project_id,
+    )
+    return {'items': _serialize_count_batch_items(targets, counts)}
 
 
 @router.post('/api/comments/previews/batch', summary='Preview comments on many files')

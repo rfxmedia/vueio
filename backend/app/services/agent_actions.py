@@ -27,8 +27,8 @@ from app.services.auth import INTERNAL_CALL_SCOPE_KEY
 
 logger = logging.getLogger(__name__)
 
-# A response larger than this is refused instead of read into memory.
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# A response larger than this is refused instead of read into memory (matches MAX_UPLOAD_BYTES).
+MAX_RESPONSE_BYTES = 25 * 1024 * 1024
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 CALL_TIMEOUT_SECONDS = 180
 

@@ -7,14 +7,20 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.db import get_db
 from app.models import Comment, HorizonShot, HorizonShotVersion, MediaAsset
 from app.services.auth import get_request_user
 from app.services.horizons.shots import visible_horizon_shots_query
 from app.services.horizons.team import _horizon_shot_assignment_clause, serialize_horizon_shot_assignments
-from app.services.horizons.trackers import _serialize_horizon_tracker_tags, serialize_horizon_shot_version_media
+from app.services.horizons.trackers import (
+    _serialize_horizon_tracker_tags,
+    serialize_horizon_shot_version_media,
+    visible_horizon_tracker_shot_counts,
+)
 from app.services.media_resolution import resolve_media_asset_path
+from app.services.projects import resolve_project_root
 from app.services.file_access import require_user_file_browser_read_access
 from app.services.horizons.common import SHOT_STATUS_ORDER
 from app.services.horizons.extras import summarize_version_extras
@@ -127,7 +133,17 @@ def list_trackers(project_id: str, vueio_session: str = Cookie(None), x_vueio_ag
     """List a project's trackers with their ids, names, descriptions and shot counts."""
     user, auth_mode = get_request_user(vueio_session, x_vueio_agent_key)
     _project, access_role = require_horizon_project_access(db, project_id, user, auth_mode=auth_mode, required_role='viewer')
-    trackers = [serialize_horizon_tracker_summary(db, tracker, user=user, access_role=access_role) for tracker in list_horizon_trackers(db, project_id)]
+    shot_counts = visible_horizon_tracker_shot_counts(db, project_id, user=user, access_role=access_role)
+    trackers = [
+        serialize_horizon_tracker_summary(
+            db,
+            tracker,
+            user=user,
+            access_role=access_role,
+            shot_count=shot_counts.get(tracker.id, 0),
+        )
+        for tracker in list_horizon_trackers(db, project_id)
+    ]
     if is_restricted_horizon_artist(user, access_role):
         trackers = [tracker for tracker in trackers if (tracker.get('shot_count') or 0) > 0]
     return {'trackers': trackers}
@@ -234,11 +250,25 @@ def get_tracker_overview(
     versions = db.query(HorizonShotVersion, MediaAsset, ranked.c.version_count).join(
         ranked, ranked.c.version_id == HorizonShotVersion.id,
     ).outerjoin(MediaAsset, MediaAsset.id == HorizonShotVersion.media_asset_id).filter(ranked.c.rank == 1).all() if page else []
+    project_root = (
+        resolve_project_root(_project)
+        if any(asset is not None and asset.storage_scope != 'media_root' for _, asset, _ in versions)
+        else None
+    )
     latest = {}
     for version, asset, count in versions:
         if asset:
-            resolve_media_asset_path(asset, project_id=project_id, db=db)
-        latest[version.shot_id] = (serialize_horizon_shot_version_media(version, asset), count)
+            full_path, _cache_key, _scope = resolve_media_asset_path(
+                asset,
+                project_id=project_id,
+                db=db,
+                project_root=project_root,
+                validate_source=False,
+            )
+            exists = bool(full_path is not None and full_path.is_file())
+            latest[version.shot_id] = (serialize_horizon_shot_version_media(version, asset, exists=exists), count)
+        else:
+            latest[version.shot_id] = (serialize_horizon_shot_version_media(version, None), count)
     counts = {
         version_id: (int(open_threads or 0), int(count))
         for version_id, open_threads, count in db.query(
@@ -668,18 +698,25 @@ async def upload_tracker_delivery_logo(project_id: str, tracker_ref: str, file: 
     The logo appears in the tracker's delivery view. Records a tracker_updated
     event.
     """
-    user, auth_mode = get_request_user(vueio_session, x_vueio_agent_key)
-    _require_tracker_management(db, project_id=project_id, user=user, auth_mode=auth_mode, required_role='owner')
-    tracker = get_horizon_tracker_by_ref(db, project_id, tracker_ref)
-    settings = tracker_settings_for(tracker)
-    previous_logo = settings['delivery']['logo_upload_name']
-    upload_name = await store_delivery_logo_upload(f'{project_id}-{tracker.id}', file)
-    settings['delivery']['logo_upload_name'] = upload_name
-    tracker = update_horizon_tracker(db, project_id, tracker_ref, settings=settings, fields_set={'settings'}, commit=False)
-    _record_tracker_update(db, tracker=tracker, user=user, auth_mode=auth_mode, fields=['delivery logo'])
-    if previous_logo and previous_logo != upload_name:
-        preserve_delivery_logo_upload(previous_logo)
-    return {'status': 'success', 'logo_upload_name': upload_name, 'settings': tracker_settings_for(tracker)}
+    def _prepare():
+        user, auth_mode = get_request_user(vueio_session, x_vueio_agent_key)
+        _require_tracker_management(db, project_id=project_id, user=user, auth_mode=auth_mode, required_role='owner')
+        tracker = get_horizon_tracker_by_ref(db, project_id, tracker_ref)
+        settings = tracker_settings_for(tracker)
+        return user, auth_mode, tracker.id, settings, settings['delivery']['logo_upload_name']
+
+    user, auth_mode, tracker_id, settings, previous_logo = await run_in_threadpool(_prepare)
+    upload_name = await store_delivery_logo_upload(f'{project_id}-{tracker_id}', file)
+
+    def _finish():
+        settings['delivery']['logo_upload_name'] = upload_name
+        tracker = update_horizon_tracker(db, project_id, tracker_ref, settings=settings, fields_set={'settings'}, commit=False)
+        _record_tracker_update(db, tracker=tracker, user=user, auth_mode=auth_mode, fields=['delivery logo'])
+        if previous_logo and previous_logo != upload_name:
+            preserve_delivery_logo_upload(previous_logo)
+        return {'status': 'success', 'logo_upload_name': upload_name, 'settings': tracker_settings_for(tracker)}
+
+    return await run_in_threadpool(_finish)
 
 
 @router.post('/api/projects/{project_id}/trackers/{tracker_ref}/delivery-logo/select', summary='Use a file as the delivery logo')

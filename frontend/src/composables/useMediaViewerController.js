@@ -1,6 +1,7 @@
 import { computed, getCurrentScope, nextTick, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
 import api, { buildShareCredentialQuery, getApiErrorMessage, resolveAccessEndpoint } from '../lib/api'
+import { isSafePngDataUrl } from '../lib/annotations'
 import { getCanonicalMediaRefs, getMediaKind, normalizeMediaEntity } from '../lib/mediaEntity'
 import { parseCubeLut } from '../lib/cubeLut'
 import { formatSizeBytes, formatTimecodeWithFrames } from '../utils/formatters'
@@ -87,6 +88,7 @@ export function useMediaViewerController({
   getFallbackFrameSourceName,
   onError,
   onTrackerActivityChanged,
+  onCommentCountsLoaded,
   onThumbnailUpdated,
   onMediaChanged,
   onMediaDismissed,
@@ -133,6 +135,7 @@ export function useMediaViewerController({
   const commentReferenceOriginContext = computed(() => commentReferenceHistory.value.at(-1)?.context || null)
 
   let activityFocusCommentTimer = null
+  let pdfAnnotationRequestId = 0
   let annotations = null
   let mediaComments = null
   let preserveCommentReferenceHistory = false
@@ -364,11 +367,41 @@ export function useMediaViewerController({
     documentTarget,
   })
 
+  async function focusPdfCommentWithAnnotation(comment) {
+    const annotationData = comment?.annotation_data
+    if (!annotationData || isSafePngDataUrl(annotationData)) {
+      annotations.requestPdfFocus(comment)
+      return
+    }
+    if (typeof annotationData !== 'string' || !/^\/api\/comments\/\d+\/annotation\.png(?:\?.*)?$/.test(annotationData)) {
+      annotations.requestPdfFocus(comment)
+      return
+    }
+    const requestId = ++pdfAnnotationRequestId
+    annotations.requestPdfFocus(comment)
+    try {
+      const response = await fetch(annotationData, { credentials: 'same-origin' })
+      if (!response.ok || requestId !== pdfAnnotationRequestId || !media.isViewingPdf.value) return
+      const blob = await response.blob()
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+        reader.onerror = () => reject(reader.error)
+        reader.readAsDataURL(blob)
+      })
+      if (requestId !== pdfAnnotationRequestId || !media.isViewingPdf.value || !isSafePngDataUrl(dataUrl)) return
+      comment.annotation_data = dataUrl
+      annotations.requestPdfFocus({ ...comment, annotation_data: dataUrl })
+    } catch {
+      // Best-effort lazy annotation hydration for PDF comments.
+    }
+  }
+
   function seekToComment(comment) {
     frames.setFrameCaptureComment(comment)
     void focusViewerCommentCard(comment?.id)
     if (media.isViewingPdf.value) {
-      annotations.requestPdfFocus(comment)
+      void focusPdfCommentWithAnnotation(comment)
       return
     }
 
@@ -410,6 +443,7 @@ export function useMediaViewerController({
     getShotVersions,
     handleError: reportError,
     onTrackerActivityChanged,
+    onCommentCountsLoaded,
     rememberPausedTime: transport.rememberPausedTime,
     setupAnnotationCanvas: annotations.setupAnnotationCanvas,
     clearAnnotationPreview: annotations.clearAnnotationPreview,
@@ -575,6 +609,7 @@ export function useMediaViewerController({
   }
 
   function dismissCurrentMedia({ preserveCommentHistory = false } = {}) {
+    pdfAnnotationRequestId += 1
     if (!preserveCommentHistory && !preserveCommentReferenceHistory) {
       commentReferenceHistory.value = []
     }

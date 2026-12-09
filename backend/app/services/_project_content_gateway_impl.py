@@ -17,7 +17,6 @@ from app.services.horizons.media import (
     can_access_horizon_folder_path,
     can_access_horizon_media_asset_id,
     can_access_horizon_shot_version_id,
-    get_horizon_media_asset_by_path,
     list_visible_horizon_folder_assets,
     list_visible_horizon_media_assets,
 )
@@ -25,21 +24,30 @@ from app.services.horizons.projects import get_horizon_project
 from app.services.horizons.shots import list_visible_horizon_shots
 from app.services.horizons.version_publication import held_media_asset_ids_for_project, held_media_paths_for_project
 from app.services.horizons.team import (
+    get_horizon_user_workspace_path,
     is_horizon_user_workspace_path,
-    is_horizon_workspace_root_path,
     is_restricted_horizon_artist,
+    serialize_horizon_team_user,
 )
 from app.services.horizons.trackers import build_tracker_content_item, list_horizon_trackers
-from app.services.media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, format_size, get_safe_path, get_video_duration_quick, needs_transcode
+from app.services.media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, format_size, get_safe_path, needs_transcode
 from app.services.media_assets import attach_canonical_media_identity, get_media_asset_kind, normalize_storage_scope, register_media_asset
-from app.services.media_resolution import resolve_media_asset_path, resolve_media_target, resolve_project_link_target
+from app.services.media_metadata import get_cached_video_info
+from app.services.media_resolution import resolve_media_asset_path, resolve_media_target, resolve_project_link_target, source_signature_from_stat
 from app.services.project_access import resolve_authorized_legacy_project_media_target, verify_path_in_project
 from app.services.project_link_content import build_linked_folder_items, collect_project_virtual_zip_entries, count_project_folder_items, links_in_virtual_folder
 from app.services.project_links import build_linked_file_item, build_linked_folder_item, find_link_by_virtual_path, join_rel_path, linked_virtual_root, link_storage_scope
 from app.services.project_permissions import make_project_path_smb_mutable
 from app.services.projects import get_project_dir, load_project_links, project_storage_is_read_only, resolve_project_root
 from app.services.sandboxes import build_sandbox_content_item, list_sandboxes
-from app.services.share_access import _resolve_horizons_media_target_by_refs, build_project_file_info_payload, normalize_virtual_path, resolve_shared_horizons_object_target
+from app.services.share_access import (
+    _resolve_horizons_media_target_by_refs,
+    batch_unique_shot_version_ids,
+    build_project_file_info_payload,
+    normalize_virtual_path,
+    resolve_shared_horizons_object_target,
+)
+from app.services.uploads import UPLOAD_SCOPE_PROJECT, batch_latest_upload_metadata
 from app.services.zip_utils import ZipDiscoveryBudget, ZipEntry, ZipFileIdentity, collect_boundary_zip_entries, new_zip_discovery_budget, unique_arcname
 from app.services.user_access import is_restricted_project_member
 
@@ -109,6 +117,26 @@ def _virtual_path_is_inside(virtual_path: str | None, parent_path: str | None) -
 def _is_artist_user(user: dict | None) -> bool:
     return is_restricted_project_member(user)
 
+
+def _horizon_workspace_root_paths() -> set[str]:
+    from app.services.auth import load_users
+
+    roots: set[str] = set()
+    for account in (load_users() or {}).values():
+        if serialize_horizon_team_user(account):
+            roots.add(get_horizon_user_workspace_path(account))
+    return roots
+
+
+def _asset_matches_unchanged_file(asset: object | None, stat) -> bool:
+    if asset is None or getattr(asset, 'unavailable_reason', None) is not None:
+        return False
+    if not getattr(asset, 'content_hash', None) or getattr(asset, 'file_size', None) != stat.st_size:
+        return False
+    if getattr(asset, 'modified_at', None) != stat.st_mtime:
+        return False
+    return getattr(asset, 'source_signature', None) == source_signature_from_stat(stat)
+
 def _horizon_asset_map_by_path(assets: list) -> dict[str, object]:
     result: dict[str, object] = {}
     ordered_assets = sorted(assets or [], key=lambda asset: ((getattr(asset, 'file_path', '') or '').strip().strip('/'), -(getattr(asset, 'updated_at', None) or getattr(asset, 'created_at', None) or 0)))
@@ -123,7 +151,7 @@ def append_horizon_asset_virtual_items(items: list[dict], db: Session, project_i
     prefix = f'{normalized_path}/' if normalized_path else ''
     existing_keys = {(item.get('type'), item.get('name')) for item in items}
     folder_counts: dict[str, int] = {}
-    file_items: list[dict] = []
+    pending_files: list[tuple[str, Path | None, str | None, object, bool]] = []
     for asset in assets:
         asset_scope = normalize_storage_scope(getattr(asset, 'storage_scope', None))
         if asset_scope in {'media_root', 'tracker_version', 'thumbnail', 'transcode', 'derived_artifact'}:
@@ -142,12 +170,36 @@ def append_horizon_asset_virtual_items(items: list[dict], db: Session, project_i
         if ('file', name) in existing_keys:
             continue
         asset_path_fs, _cache_key, storage_scope = resolve_media_asset_path(asset, project_id=project_id, db=db)
-        if get_media_asset_kind(asset_scope) == 'runtime' and not bool(asset_path_fs and asset_path_fs.exists()):
+        exists = bool(asset_path_fs and asset_path_fs.exists())
+        if get_media_asset_kind(asset_scope) == 'runtime' and not exists:
             continue
-        file_item = build_project_file_info_payload(project_id, asset_path, asset_path_fs, db=db, storage_scope=storage_scope, asset=asset, exists=bool(asset_path_fs and asset_path_fs.exists()))
-        file_item['is_linked'] = False
-        file_items.append(file_item)
+        pending_files.append((asset_path, asset_path_fs, storage_scope, asset, exists))
         existing_keys.add(('file', name))
+
+    file_items: list[dict] = []
+    if pending_files:
+        unique_versions = batch_unique_shot_version_ids(db, project_id, [getattr(asset, 'id', None) for _, _, _, asset, _ in pending_files])
+        upload_meta = batch_latest_upload_metadata(
+            db,
+            scope_type=UPLOAD_SCOPE_PROJECT,
+            project_id=project_id,
+            final_paths=[asset_path for asset_path, _, _, _, _ in pending_files],
+        )
+        for asset_path, asset_path_fs, storage_scope, asset, exists in pending_files:
+            file_item = build_project_file_info_payload(
+                project_id,
+                asset_path,
+                asset_path_fs,
+                db=db,
+                storage_scope=storage_scope,
+                asset=asset,
+                exists=exists,
+                upload_metadata_by_path=upload_meta,
+                unique_shot_version_by_asset_id=unique_versions,
+                skip_asset_lookup=True,
+            )
+            file_item['is_linked'] = False
+            file_items.append(file_item)
     for folder_name, asset_count in folder_counts.items():
         if ('folder', folder_name) in existing_keys:
             continue
@@ -159,6 +211,7 @@ def append_horizon_asset_virtual_items(items: list[dict], db: Session, project_i
 def append_linked_project_items(db: Session, project_id: str, items: list[dict], links: list[dict], normalized_path: str, *, include_counts: bool, folder_thumbnail_paths: set[str] | None = None, allowed_virtual_root: str | None = None, probe_video_duration: bool = False) -> None:
     links_in_folder = links_in_virtual_folder(links, normalized_path)
     existing_names = {(item.get('type'), item.get('name')) for item in items}
+    registered_any = False
     for link in links_in_folder:
         virtual_root = linked_virtual_root(link)
         if allowed_virtual_root and not _virtual_path_is_inside(virtual_root, allowed_virtual_root):
@@ -194,9 +247,27 @@ def append_linked_project_items(db: Session, project_id: str, items: list[dict],
             continue
         stat = source_path.stat()
         ext = source_path.suffix.lower()
-        duration = get_video_duration_quick(source_path) if probe_video_duration and ext in VIDEO_EXTENSIONS else 0
-        asset = register_media_asset(db, project_id, source_rel_path, storage_scope=storage_scope)
+        asset = register_media_asset(db, project_id, source_rel_path, storage_scope=storage_scope, commit=False)
+        if asset is not None:
+            registered_any = True
+        duration = (
+            float(
+                get_cached_video_info(
+                    db,
+                    source_path,
+                    source_rel_path,
+                    project_id=project_id,
+                    storage_scope=storage_scope,
+                    media_asset_id=asset.id if asset else None,
+                ).get('duration')
+                or 0
+            )
+            if probe_video_duration and ext in VIDEO_EXTENSIONS
+            else 0
+        )
         items.append(build_linked_file_item(name=source_path.name, virtual_path=virtual_root, source_path=source_rel_path, extension=ext.lstrip('.'), size=stat.st_size, size_formatted=format_size(stat.st_size), mtime=stat.st_mtime, ctime=getattr(stat, 'st_birthtime', stat.st_ctime), is_video=ext in VIDEO_EXTENSIONS, is_image=ext in IMAGE_EXTENSIONS, is_pdf=ext in PDF_EXTENSIONS, duration=duration, duration_formatted=f"{int(duration // 60)}:{int(duration % 60):02d}" if duration else '', needs_transcode=needs_transcode(source_path) if ext in VIDEO_EXTENSIONS else False, media_asset_id=asset.id if asset else None, storage_scope=storage_scope))
+    if registered_any or db.new or db.dirty or db.deleted:
+        db.commit()
 
 def _append_workspace_tracker_shortcuts(db: Session, project_id: str, items: list[dict], *, user: dict | None, access_role: str | None) -> None:
     existing_tracker_names = {item.get('name') for item in items if item.get('type') == 'tracker'}
@@ -342,24 +413,86 @@ class HorizonsProjectAuthPolicy:
             make_project_path_smb_mutable(target_dir)
         items: list[dict] = []
         if target_dir.exists() and target_dir.is_dir():
+            dir_entries: list[tuple[Path, str]] = []
+            file_entries: list[tuple[Path, str]] = []
             for entry in sorted(target_dir.iterdir(), key=lambda item: (item.is_symlink() or not item.is_dir(), item.name.lower())):
                 if entry.is_symlink() or entry.name.startswith('.') or entry.name == 'project.json':
                     continue
                 rel_path = str(entry.relative_to(project_dir))
                 if entry.is_dir():
-                    items.append({'name': entry.name, 'path': rel_path, 'type': 'folder', 'item_count': count_project_folder_items(project_dir, rel_path, links, include_counts=include_counts), 'is_workspace': is_horizon_workspace_root_path(rel_path), 'custom_thumbnail': rel_path in folder_thumbnail_paths, **_folder_time_metadata(entry)})
+                    dir_entries.append((entry, rel_path))
                 elif not entry.name.endswith('.tracker.json'):
+                    file_entries.append((entry, rel_path))
+
+            workspace_roots = _horizon_workspace_root_paths() if (not normalized_path and dir_entries) else set()
+            for entry, rel_path in dir_entries:
+                items.append({
+                    'name': entry.name,
+                    'path': rel_path,
+                    'type': 'folder',
+                    'item_count': count_project_folder_items(project_dir, rel_path, links, include_counts=include_counts),
+                    'is_workspace': rel_path in workspace_roots,
+                    'custom_thumbnail': rel_path in folder_thumbnail_paths,
+                    **_folder_time_metadata(entry),
+                })
+
+            if file_entries:
+                resolved_files: list[tuple[Path, str, object | None]] = []
+                dirty = False
+                for entry, rel_path in file_entries:
                     asset = folder_asset_by_path.get(rel_path)
                     if not read_only:
-                        asset = register_media_asset(self.db, self.project_id, rel_path, storage_scope='project') or asset
-                    item = build_project_file_info_payload(self.project_id, rel_path, entry, db=self.db, asset=asset)
+                        try:
+                            stat = entry.stat()
+                        except OSError:
+                            stat = None
+                        if stat is None or not _asset_matches_unchanged_file(asset, stat):
+                            registered = register_media_asset(self.db, self.project_id, rel_path, storage_scope='project', commit=False)
+                            if registered is not None:
+                                asset = registered
+                                dirty = True
+                    resolved_files.append((entry, rel_path, asset))
+                if dirty or self.db.new or self.db.dirty or self.db.deleted:
+                    self.db.commit()
+
+                unique_versions = batch_unique_shot_version_ids(
+                    self.db,
+                    self.project_id,
+                    [getattr(asset, 'id', None) for _, _, asset in resolved_files if asset is not None],
+                )
+                upload_meta = batch_latest_upload_metadata(
+                    self.db,
+                    scope_type=UPLOAD_SCOPE_PROJECT,
+                    project_id=self.project_id,
+                    final_paths=[rel_path for _, rel_path, _ in resolved_files],
+                )
+                for entry, rel_path, asset in resolved_files:
+                    item = build_project_file_info_payload(
+                        self.project_id,
+                        rel_path,
+                        entry,
+                        db=self.db,
+                        asset=asset,
+                        upload_metadata_by_path=upload_meta,
+                        unique_shot_version_by_asset_id=unique_versions,
+                        project_links=links,
+                        skip_asset_lookup=True,
+                    )
                     item['is_linked'] = False
                     items.append(item)
         append_linked_project_items(self.db, self.project_id, items, links, normalized_path, include_counts=include_counts, folder_thumbnail_paths=folder_thumbnail_paths, allowed_virtual_root=allowed_virtual_root)
         return items
 
     def resolve(self, ref: ContentRef, *, purpose: str) -> ResolvedContent:
-        return _resolve_horizons_object(self.db, self.project_id, ref, detail='Horizons media asset not found', user=self.user, access_role=self.access_role)
+        return _resolve_horizons_object(
+            self.db,
+            self.project_id,
+            ref,
+            detail='Horizons media asset not found',
+            user=self.user,
+            access_role=self.access_role,
+            include_metadata=(purpose == 'metadata'),
+        )
 
     def collect_zip_entries(self, request: AuthorizedZipRequest) -> list[ZipEntry]:
         entries: list[ZipEntry] = []
@@ -384,7 +517,7 @@ class LegacyProjectAuthPolicy(HorizonsProjectAuthPolicy):
             return super().resolve(ref, purpose=purpose)
         full_path, cache_key, storage_scope = resolve_project_link_target(self.project_id, ref.path)
         if full_path and full_path.exists():
-            payload = build_project_file_info_payload(self.project_id, ref.path, full_path, db=self.db, storage_scope=storage_scope)
+            payload = build_project_file_info_payload(self.project_id, ref.path, full_path, db=self.db, storage_scope=storage_scope) if purpose == 'metadata' else None
             return ResolvedContent(ref, full_path, True, cache_key, storage_scope, canonical_path=ref.path, physical_root=get_project_dir(self.project_id), payload=payload)
         full_path, cache_key, storage_scope = resolve_authorized_legacy_project_media_target(self.project_id, ref.path, self.user)
         return ResolvedContent(ref, full_path, bool(full_path and full_path.exists()), cache_key, storage_scope, canonical_path=ref.path, physical_root=get_project_dir(self.project_id))
@@ -432,10 +565,11 @@ class NasAuthPolicy:
         return entries
 
 
-def _horizons_virtual_folder_exists(project_id: str, path: str, db: Session) -> bool:
+def _horizons_virtual_folder_exists(project_id: str, path: str, db: Session, *, assets: list | None = None) -> bool:
     normalized_path = normalize_virtual_path(path, allow_empty=True)
     prefix = f'{normalized_path}/'
-    return bool(normalized_path) and any(normalize_virtual_path(asset.file_path, allow_empty=True).startswith(prefix) for asset in list_visible_horizon_media_assets(db, project_id) if getattr(asset, 'file_path', None) and getattr(asset, 'storage_scope', None) != 'media_root')
+    source_assets = assets if assets is not None else list_visible_horizon_media_assets(db, project_id)
+    return bool(normalized_path) and any(normalize_virtual_path(asset.file_path, allow_empty=True).startswith(prefix) for asset in source_assets if getattr(asset, 'file_path', None) and getattr(asset, 'storage_scope', None) != 'media_root')
 
 def _list_shared_project_contents(db: Session, share, path: str, *, include_counts: bool = False) -> ContentListResult:
     project = get_horizon_project(db, share.project_id)
@@ -475,6 +609,8 @@ def _list_shared_project_contents(db: Session, share, path: str, *, include_coun
     def asset_is_held(asset: MediaAsset) -> bool:
         if str(asset.id) in held_asset_ids:
             return True
+        if not held_paths:
+            return False
         full_path, _cache_key, _scope = resolve_media_asset_path(
             asset,
             project_id=share.project_id,
@@ -488,7 +624,8 @@ def _list_shared_project_contents(db: Session, share, path: str, *, include_coun
     linked_folder_items = build_linked_folder_items(links, path, include_counts=include_counts, db=db, project_id=share.project_id)
     target = project_dir / path if path else project_dir
     verify_path_in_project(target, project_dir)
-    allow_virtual_folder = bool(path and _horizons_virtual_folder_exists(share.project_id, path, db))
+    all_visible_assets = list_visible_horizon_media_assets(db, share.project_id) if linked_folder_items is None else []
+    allow_virtual_folder = bool(path and _horizons_virtual_folder_exists(share.project_id, path, db, assets=all_visible_assets))
     if (not target.exists() or not target.is_dir()) and not allow_virtual_folder and linked_folder_items is None:
         raise HTTPException(status_code=404, detail='Folder not found')
     if linked_folder_items is not None:
@@ -499,8 +636,10 @@ def _list_shared_project_contents(db: Session, share, path: str, *, include_coun
         ]
         return ContentListResult(path, visible_linked_items, share_root=share.path if share.share_type == 'project-folder' else '')
     shared_page = get_horizon_page_by_ref(db, share.project_id, share.page_id or '') if share.share_type == 'page' else None
+    shared_asset_by_path = _horizon_asset_map_by_path(all_visible_assets)
     items: list[dict] = []
     if target.exists() and target.is_dir():
+        pending_files: list[tuple[Path, str, object | None]] = []
         for entry in sorted(target.iterdir(), key=lambda item: (item.is_symlink() or not item.is_dir(), item.name.lower())):
             if entry.is_symlink() or entry.name.startswith('.') or entry.name in HIDDEN_SHARED_FOLDERS or entry.name == 'project.json':
                 continue
@@ -515,12 +654,36 @@ def _list_shared_project_contents(db: Session, share, path: str, *, include_coun
                 except Exception:
                     pass
             else:
-                horizon_asset = get_horizon_media_asset_by_path(db, share.project_id, rel_path)
+                horizon_asset = shared_asset_by_path.get(rel_path)
                 if horizon_asset and str(horizon_asset.id) in held_asset_ids:
                     continue
                 if not horizon_asset and not (shared_page and page_allows_path(shared_page, rel_path)):
                     continue
-                item = build_project_file_info_payload(share.project_id, rel_path, entry, db=db, asset=horizon_asset)
+                pending_files.append((entry, rel_path, horizon_asset))
+        if pending_files:
+            unique_versions = batch_unique_shot_version_ids(
+                db,
+                share.project_id,
+                [getattr(asset, 'id', None) for _, _, asset in pending_files if asset is not None],
+            )
+            upload_meta = batch_latest_upload_metadata(
+                db,
+                scope_type=UPLOAD_SCOPE_PROJECT,
+                project_id=share.project_id,
+                final_paths=[rel_path for _, rel_path, _ in pending_files],
+            )
+            for entry, rel_path, horizon_asset in pending_files:
+                item = build_project_file_info_payload(
+                    share.project_id,
+                    rel_path,
+                    entry,
+                    db=db,
+                    asset=horizon_asset,
+                    upload_metadata_by_path=upload_meta,
+                    unique_shot_version_by_asset_id=unique_versions,
+                    project_links=links,
+                    skip_asset_lookup=True,
+                )
                 item['is_linked'] = False
                 items.append(item)
     append_linked_project_items(db, share.project_id, items, links, path, include_counts=include_counts, probe_video_duration=True)
@@ -531,13 +694,13 @@ def _list_shared_project_contents(db: Session, share, path: str, *, include_coun
     ]
     visible_assets = [
         asset
-        for asset in list_visible_horizon_media_assets(db, share.project_id)
+        for asset in all_visible_assets
         if not asset_is_held(asset)
     ]
     append_horizon_asset_virtual_items(items, db, share.project_id, visible_assets, path, include_counts=include_counts)
     return ContentListResult(path, items, share_root=share.path if share.share_type == 'project-folder' else '')
 
-def _resolve_horizons_object(db: Session, project_id: str, ref: ContentRef, *, detail: str, user=None, access_role: str | None = None) -> ResolvedContent:
+def _resolve_horizons_object(db: Session, project_id: str, ref: ContentRef, *, detail: str, user=None, access_role: str | None = None, include_metadata: bool = False) -> ResolvedContent:
     full_path, cache_key, storage_scope, resolved_asset_id, canonical_path = _resolve_horizons_media_target_by_refs(db, project_id, horizons_media_asset_id=ref.media_asset_id, horizons_shot_version_id=ref.shot_version_id)
     if not canonical_path or not resolved_asset_id:
         raise HTTPException(status_code=404, detail=detail)
@@ -545,30 +708,58 @@ def _resolve_horizons_object(db: Session, project_id: str, ref: ContentRef, *, d
         visible = can_access_horizon_shot_version_id(db, project_id, ref.shot_version_id, user=user, access_role=access_role) if ref.shot_version_id else can_access_horizon_media_asset_id(db, project_id, resolved_asset_id, user=user, access_role=access_role)
         if not visible:
             raise HTTPException(status_code=404, detail=detail)
+    exists = bool(full_path and full_path.exists())
+    if not include_metadata:
+        return ResolvedContent(
+            ref,
+            full_path,
+            exists,
+            cache_key,
+            storage_scope,
+            media_asset_id=resolved_asset_id,
+            shot_version_id=ref.shot_version_id,
+            canonical_path=canonical_path,
+            physical_root=None,
+            payload=None,
+        )
     asset = db.query(MediaAsset).filter(MediaAsset.id == resolved_asset_id).filter(MediaAsset.project_id == project_id).first()
     if asset is None:
         raise HTTPException(status_code=404, detail=detail)
-    payload = build_project_file_info_payload(project_id, canonical_path, full_path, db=db, storage_scope=storage_scope, asset=asset, exists=bool(full_path and full_path.exists()))
+    payload = build_project_file_info_payload(project_id, canonical_path, full_path, db=db, storage_scope=storage_scope, asset=asset, exists=exists)
     if ref.shot_version_id is None:
         payload.pop('version_id', None)
         payload.pop('horizons_shot_version_id', None)
     payload = attach_canonical_media_identity(payload, media_asset_id=resolved_asset_id, shot_version_id=ref.shot_version_id)
-    return ResolvedContent(ref, full_path, bool(full_path and full_path.exists()), cache_key, storage_scope, media_asset_id=resolved_asset_id, shot_version_id=ref.shot_version_id, canonical_path=canonical_path, physical_root=resolve_project_root(get_horizon_project(db, project_id)), payload=payload)
+    return ResolvedContent(ref, full_path, exists, cache_key, storage_scope, media_asset_id=resolved_asset_id, shot_version_id=ref.shot_version_id, canonical_path=canonical_path, physical_root=resolve_project_root(get_horizon_project(db, project_id)), payload=payload)
 
-def resolve_horizons_object_auth(db: Session, project_id: str, *, asset_id: str | None = None, version_id: str | None = None, detail: str, user=None, access_role: str | None = None) -> ResolvedContent:
+def resolve_horizons_object_auth(db: Session, project_id: str, *, asset_id: str | None = None, version_id: str | None = None, detail: str, user=None, access_role: str | None = None, include_metadata: bool = False) -> ResolvedContent:
     ref = ContentRef(namespace='horizons_shot_version' if version_id else 'horizons_media_asset', project_id=project_id, media_asset_id=asset_id, shot_version_id=version_id)
-    return _resolve_horizons_object(db, project_id, ref, detail=detail, user=user, access_role=access_role)
+    return _resolve_horizons_object(db, project_id, ref, detail=detail, user=user, access_role=access_role, include_metadata=include_metadata)
 
-def resolve_horizons_object_share(share, db: Session, *, asset_id: str | None = None, version_id: str | None = None) -> ResolvedContent:
+def resolve_horizons_object_share(share, db: Session, *, asset_id: str | None = None, version_id: str | None = None, include_metadata: bool = False) -> ResolvedContent:
     full_path, cache_key, storage_scope, resolved_asset_id, canonical_path = resolve_shared_horizons_object_target(share, db, horizons_media_asset_id=asset_id, horizons_shot_version_id=version_id)
+    exists = bool(full_path and full_path.exists())
+    ref = ContentRef(namespace='horizons_shot_version' if version_id else 'horizons_media_asset', project_id=share.project_id, share_id=share.id, media_asset_id=asset_id, shot_version_id=version_id)
+    if not include_metadata:
+        return ResolvedContent(
+            ref,
+            full_path,
+            exists,
+            cache_key,
+            storage_scope,
+            media_asset_id=resolved_asset_id,
+            shot_version_id=version_id,
+            canonical_path=canonical_path,
+            physical_root=None,
+            payload=None,
+        )
     asset = db.query(MediaAsset).filter(MediaAsset.id == resolved_asset_id).first() if resolved_asset_id else None
-    payload = build_project_file_info_payload(share.project_id, canonical_path, full_path, db=db, storage_scope=storage_scope, asset=asset, exists=bool(full_path and full_path.exists()))
+    payload = build_project_file_info_payload(share.project_id, canonical_path, full_path, db=db, storage_scope=storage_scope, asset=asset, exists=exists)
     if version_id is None:
         payload.pop('version_id', None)
         payload.pop('horizons_shot_version_id', None)
     payload = attach_canonical_media_identity(payload, media_asset_id=resolved_asset_id, shot_version_id=version_id)
-    ref = ContentRef(namespace='horizons_shot_version' if version_id else 'horizons_media_asset', project_id=share.project_id, share_id=share.id, media_asset_id=asset_id, shot_version_id=version_id)
-    return ResolvedContent(ref, full_path, bool(full_path and full_path.exists()), cache_key, storage_scope, media_asset_id=resolved_asset_id, shot_version_id=version_id, canonical_path=canonical_path, physical_root=resolve_project_root(get_horizon_project(db, share.project_id)), payload=payload)
+    return ResolvedContent(ref, full_path, exists, cache_key, storage_scope, media_asset_id=resolved_asset_id, shot_version_id=version_id, canonical_path=canonical_path, physical_root=resolve_project_root(get_horizon_project(db, share.project_id)), payload=payload)
 
 def object_payload_tuple(resolved: ResolvedContent):
     return resolved.full_path, resolved.cache_identity, resolved.payload

@@ -2,12 +2,50 @@ from __future__ import annotations
 
 import json
 import subprocess
+from functools import lru_cache
 from pathlib import Path
+
+from PIL import Image, UnidentifiedImageError
 
 from app.services.media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, format_size
 from app.services.media_metadata import get_cached_video_info
 
 PDF_EXTENSIONS = {'.pdf'}
+
+
+@lru_cache(maxsize=2048)
+def _probe_image_dimensions(path_str: str, _file_size: int, _mtime_ns: int) -> tuple[int, int] | None:
+    try:
+        with Image.open(path_str) as image:
+            width, height = image.size
+            try:
+                if image.getexif().get(0x0112) in (5, 6, 7, 8):
+                    width, height = height, width
+            except Exception:
+                pass
+            if width > 0 and height > 0:
+                return int(width), int(height)
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError):
+        pass
+
+    try:
+        probe_result = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', path_str],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if probe_result.returncode == 0:
+            probe_data = json.loads(probe_result.stdout)
+            streams = probe_data.get('streams', [])
+            if streams:
+                width = int(streams[0].get('width') or 0)
+                height = int(streams[0].get('height') or 0)
+                if width > 0 and height > 0:
+                    return width, height
+    except Exception:
+        pass
+    return None
 
 
 def build_file_metadata(
@@ -70,23 +108,11 @@ def build_file_metadata(
             'has_audio': video_info.get('has_audio', False),
         })
     elif is_image_file:
-        try:
-            probe_result = subprocess.run(
-                ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', str(file_path)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if probe_result.returncode == 0:
-                probe_data = json.loads(probe_result.stdout)
-                streams = probe_data.get('streams', [])
-                if streams:
-                    width = streams[0].get('width', 0)
-                    height = streams[0].get('height', 0)
-                    metadata['width'] = width
-                    metadata['height'] = height
-                    metadata['resolution'] = f'{width}x{height}'
-        except Exception:
-            pass
+        dims = _probe_image_dimensions(str(file_path), int(stat.st_size), int(stat.st_mtime_ns))
+        if dims:
+            width, height = dims
+            metadata['width'] = width
+            metadata['height'] = height
+            metadata['resolution'] = f'{width}x{height}'
 
     return metadata

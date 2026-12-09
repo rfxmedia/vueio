@@ -26,9 +26,14 @@ def canonical_index_specs():
 def verify_database_indexes(conn: Connection) -> None:
     migration = index_convergence_module()
     missing = []
+    indexes_by_table: dict[str, dict] = {}
     for spec in migration.CANONICAL_INDEXES:
         index_name, table_name, _columns, _unique, _predicate = spec
-        actual = migration._indexes(conn, table_name).get(index_name)
+        table_indexes = indexes_by_table.get(table_name)
+        if table_indexes is None:
+            table_indexes = migration._indexes(conn, table_name)
+            indexes_by_table[table_name] = table_indexes
+        actual = table_indexes.get(index_name)
         if actual is None or not migration._matches(actual, spec):
             missing.append(f'{table_name}.{index_name}')
     if missing:

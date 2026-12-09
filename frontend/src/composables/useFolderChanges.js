@@ -8,10 +8,36 @@ let reconcileTimer = null
 let listening = false
 let lastFocusRefresh = 0
 
+function jitterReconnectDelay(baseMs) {
+  return Math.round(baseMs * (0.75 + Math.random() * 0.5))
+}
+
+function isOffline() {
+  return typeof navigator !== 'undefined' && navigator.onLine === false
+}
+
+function isStreamConnected(stream) {
+  return Boolean(
+    stream?.source
+    && typeof EventSource !== 'undefined'
+    && stream.source.readyState === EventSource.OPEN,
+  )
+}
+
+function channelNeedsResync(channel) {
+  if (channel.needsResync) return true
+  if (!channel.streams.size) return true
+  for (const stream of channel.streams.values()) {
+    if (!isStreamConnected(stream)) return true
+  }
+  return false
+}
+
 function closeStream(stream) {
   stream.source?.close()
   stream.source = null
   window.clearTimeout(stream.retryTimer)
+  stream.retryTimer = null
 }
 
 function dispatch(channel, paths) {
@@ -35,12 +61,13 @@ function connectStream(channel, paths) {
   const stream = { source: null, retryTimer: null, retryDelay: 2000 }
 
   function connect() {
-    if (document.hidden || channel.streams.get(key) !== stream) return
+    if (document.hidden || isOffline() || channel.streams.get(key) !== stream) return
     const source = new EventSource(`/api/folder-events?${params}`)
     stream.source = source
     const receive = event => {
       if (stream.source !== source) return
       stream.retryDelay = 2000
+      if (event.type === 'ready') channel.needsResync = false
       try {
         const payload = JSON.parse(event.data)
         if (Array.isArray(payload.paths)) dispatch(channel, payload.paths)
@@ -53,15 +80,21 @@ function connectStream(channel, paths) {
     source.addEventListener('denied', () => {
       if (stream.source !== source) return
       closeStream(stream)
+      channel.needsResync = true
       // The authorized listing clears revoked content and shows its normal error.
       dispatch(channel, paths)
-      stream.retryTimer = window.setTimeout(connect, 30000)
+      if (!isOffline()) {
+        stream.retryTimer = window.setTimeout(connect, jitterReconnectDelay(30000))
+      }
     })
     source.onerror = () => {
       if (stream.source !== source) return
       source.close()
       stream.source = null
-      stream.retryTimer = window.setTimeout(connect, stream.retryDelay)
+      channel.needsResync = true
+      if (!isOffline() && !document.hidden) {
+        stream.retryTimer = window.setTimeout(connect, jitterReconnectDelay(stream.retryDelay))
+      }
       stream.retryDelay = Math.min(30000, stream.retryDelay * 2)
     }
   }
@@ -95,7 +128,7 @@ function reconcile() {
       closeStream(stream)
       channel.streams.delete(key)
     }
-    if (typeof EventSource === 'undefined') continue
+    if (typeof EventSource === 'undefined' || isOffline()) continue
     for (const paths of batches) {
       if (!document.hidden && !channel.streams.has(JSON.stringify(paths))) connectStream(channel, paths)
     }
@@ -111,13 +144,14 @@ function pause() {
   window.clearTimeout(reconcileTimer)
   reconcileTimer = null
   for (const channel of channels.values()) {
+    if (channel.streams.size) channel.needsResync = true
     for (const stream of channel.streams.values()) closeStream(stream)
     channel.streams.clear()
   }
 }
 
 function resume() {
-  if (!document.hidden) scheduleReconcile()
+  if (!document.hidden && !isOffline()) scheduleReconcile()
 }
 
 function visibilityChanged() {
@@ -126,12 +160,18 @@ function visibilityChanged() {
 }
 
 function focus() {
-  if (document.hidden || Date.now() - lastFocusRefresh < 2000) return
-  lastFocusRefresh = Date.now()
+  if (document.hidden || isOffline() || Date.now() - lastFocusRefresh < 2000) return
+  let anyResynced = false
   for (const channel of channels.values()) {
+    if (!channelNeedsResync(channel)) continue
+    channel.needsResync = false
+    anyResynced = true
     dispatch(channel, [...new Set([...channel.subscriptions].flatMap(item => [...item.paths]))])
   }
-  resume()
+  if (anyResynced) {
+    lastFocusRefresh = Date.now()
+    resume()
+  }
 }
 
 function setListening(enabled) {
@@ -153,7 +193,7 @@ function subscribe(scope, paths, refresh) {
   const key = JSON.stringify(scope)
   let channel = channels.get(key)
   if (!channel) {
-    channel = { scope, subscriptions: new Set(), streams: new Map() }
+    channel = { scope, subscriptions: new Set(), streams: new Map(), needsResync: false }
     channels.set(key, channel)
   }
   const controller = new AbortController()

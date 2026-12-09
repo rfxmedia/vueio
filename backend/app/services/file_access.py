@@ -59,11 +59,6 @@ def check_folder_navigation_permission(user: dict, path: str) -> bool:
     )
 
 
-def check_folder_permission(user: dict, path: str) -> bool:
-    """Compatibility alias for browser navigation checks."""
-    return check_folder_navigation_permission(user, path)
-
-
 def require_user_file_browser_read_access(user: dict, path: str) -> dict:
     if not _has_file_browser_access(user):
         raise HTTPException(status_code=403, detail='File Browser access required')

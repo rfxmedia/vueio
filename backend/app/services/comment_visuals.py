@@ -8,6 +8,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+import threading
 from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
@@ -29,6 +30,7 @@ from app.services.media_resolution import resolve_media_asset_path
 settings = get_settings()
 # v3: video frames show the frame the review player shows at that moment.
 COMMENT_VISUAL_CACHE_VERSION = 'comment-visual-v3'
+_ffmpeg_frame_semaphore = threading.Semaphore(2)
 
 
 def comment_visual_url(comment_id: int, kind: str) -> str:
@@ -286,12 +288,13 @@ def _render_frame(source: Path, timestamp: float, output: Path, annotation_path:
             shown = math.floor(seek * rate + Fraction(1, 1000))
             seek = max(0.0, float((shown - Fraction(1, 4)) / rate))
         try:
-            result = subprocess.run(
-                ['ffmpeg', '-y', '-ss', f'{seek:.6f}',
-                 '-i', str(source), '-frames:v', '1', '-vf', scale, '-q:v', '2', str(output)],
-                capture_output=True,
-                timeout=45,
-            )
+            with _ffmpeg_frame_semaphore:
+                result = subprocess.run(
+                    ['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-threads', '2',
+                     '-ss', f'{seek:.6f}', '-i', str(source), '-frames:v', '1', '-vf', scale, '-q:v', '2', str(output)],
+                    capture_output=True,
+                    timeout=45,
+                )
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(status_code=504, detail='Unable to generate the frame') from exc
         except FileNotFoundError as exc:

@@ -14,9 +14,8 @@ from app.services.horizons.projects import get_horizon_project
 from app.services.horizons.shots import get_horizon_shot_by_ref, require_horizon_shot_view_access
 from app.services.horizons.team import (
     get_horizon_assignable_user,
-    get_horizon_shot_assignee_ids,
     get_horizon_user_workspace_path,
-    serialize_horizon_shot_assignees,
+    serialize_horizon_shot_assignments,
     serialize_horizon_team_user,
 )
 from app.services.horizons.trackers import get_horizon_tracker_by_ref
@@ -48,23 +47,25 @@ class ShotCommandBase:
             self._emit(result, ctx, 'status_changed', shot=shot, payload={'shot_id': shot.id, 'shot_code': shot.shot_code, 'old_value': old['status'], 'new_value': shot.status, 'old_label': old['status'].replace('_', ' '), 'new_label': shot.status.replace('_', ' ')})
         if 'category' in fields and requested_category != old['category']:
             self._emit(result, ctx, 'category_changed', shot=shot, payload={'shot_id': shot.id, 'shot_code': shot.shot_code, 'old_value': old['category'], 'new_value': shot.category, 'old_tag': old['category'], 'tag': shot.category})
-        if {'assignee_user_id', 'assignee_user_ids'} & fields and get_horizon_shot_assignee_ids(shot) != old['assignee_ids']:
-            new_ids = get_horizon_shot_assignee_ids(shot)
-            new_assignees = serialize_horizon_shot_assignees(shot)
-            self._emit(result, ctx, 'assignee_changed', shot=shot, payload={
-                'shot_id': shot.id,
-                'shot_code': shot.shot_code,
-                'old_value': old['assignee_user_id'],
-                'new_value': shot.assignee_user_id,
-                'old_assignee_name': old['assignees'][0].get('display_name') if old['assignees'] else None,
-                'assignee_name': new_assignees[0].get('display_name') if new_assignees else None,
-                'old_assignee_user_ids': old['assignee_ids'],
-                'assignee_user_ids': new_ids,
-                'old_assignees': old['assignees'],
-                'assignees': new_assignees,
-                'added_assignee_user_ids': [user_id for user_id in new_ids if user_id not in old['assignee_ids']],
-                'removed_assignee_user_ids': [user_id for user_id in old['assignee_ids'] if user_id not in new_ids],
-            })
+        if {'assignee_user_id', 'assignee_user_ids'} & fields:
+            new_assignment = serialize_horizon_shot_assignments(self.db, [shot])[shot.id]
+            new_ids = new_assignment['assignee_user_ids']
+            if new_ids != old['assignee_ids']:
+                new_assignees = new_assignment['assignees']
+                self._emit(result, ctx, 'assignee_changed', shot=shot, payload={
+                    'shot_id': shot.id,
+                    'shot_code': shot.shot_code,
+                    'old_value': old['assignee_user_id'],
+                    'new_value': shot.assignee_user_id,
+                    'old_assignee_name': old['assignees'][0].get('display_name') if old['assignees'] else None,
+                    'assignee_name': new_assignees[0].get('display_name') if new_assignees else None,
+                    'old_assignee_user_ids': old['assignee_ids'],
+                    'assignee_user_ids': new_ids,
+                    'old_assignees': old['assignees'],
+                    'assignees': new_assignees,
+                    'added_assignee_user_ids': [user_id for user_id in new_ids if user_id not in old['assignee_ids']],
+                    'removed_assignee_user_ids': [user_id for user_id in old['assignee_ids'] if user_id not in new_ids],
+                })
 
     def _emit(self, result: ShotCommandResult, ctx: ShotCommandContext, event_type: str, *, shot: HorizonShot | None = None, version: HorizonShotVersion | None = None, shot_id: str | None = None, payload: dict | None = None) -> None:
         event = {'event_type': event_type, 'shot_id': shot.id if shot is not None else shot_id, 'shot_version_id': version.id if version is not None else None, 'payload': payload or {}}

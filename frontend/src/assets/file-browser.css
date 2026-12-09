@@ -851,7 +851,7 @@
 }
 
 @media (max-width: 420px) {
-  .file-grid:has(> .v-folder-card):not(:has(> .file-card:not(.v-folder-card))) {
+  .file-grid.is-folders-only {
     grid-template-columns: minmax(0, 1fr);
   }
 }

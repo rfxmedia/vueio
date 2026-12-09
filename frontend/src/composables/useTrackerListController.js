@@ -18,6 +18,7 @@ const CATEGORY_COLORS = [
 ]
 
 const TRACKER_SAVE_DEBOUNCE = 150
+const TRACKER_SAVE_RETRY_DELAYS = [1000, 2000, 5000, 10000, 30000]
 const TRACKER_UNTAGGED_LABEL = 'Untagged'
 const LEGACY_UNCATEGORIZED_LABEL = 'Uncategorized'
 const TRACKER_UNASSIGNED_FILTER = '__unassigned__'
@@ -295,8 +296,10 @@ export function useTrackerListController(ctx) {
     const key = JSON.stringify([userId, projectId, trackerRef])
     let changes = trackerPendingChanges.get(key)
     if (!changes) {
-      changes = { projectId, trackerRef, userId, tags: null, shots: new Map() }
+      changes = { projectId, trackerRef, userId, tags: null, shots: new Map(), retries: 0 }
       trackerPendingChanges.set(key, changes)
+    } else {
+      changes.retries = 0
     }
     if (changeType === 'categories') {
       changes.tags = getOrderedTrackerTags()
@@ -314,7 +317,7 @@ export function useTrackerListController(ctx) {
     trackerPendingChanges.delete(key)
     const canSave = () => !disposed && (ctx.currentUser?.value?.id || '') === changes.userId
     const endpoint = `/api/projects/${changes.projectId}/trackers/${encodeURIComponent(changes.trackerRef)}`
-    let retry = false
+    let retryDelay = null
     trackerSaving.value = true
 
     try {
@@ -329,32 +332,41 @@ export function useTrackerListController(ctx) {
         await api.put(`${endpoint}/shots/${encodeURIComponent(shotRef)}`, patch)
         changes.shots.delete(shotRef)
       }
+      changes.retries = 0
       invalidateTrackerPayloads(changes.userId || 'session', changes.projectId)
     } catch (error) {
       console.error('Tracker save failed')
       if (canSave()) {
-        const newer = trackerPendingChanges.get(key)
-        if (newer) {
-          if (newer.tags === null) newer.tags = changes.tags
-          for (const [shotRef, patch] of changes.shots) {
-            if (!newer.shots.has(shotRef)) newer.shots.set(shotRef, patch)
+        const nextRetryIndex = Number(changes.retries || 0)
+        if (nextRetryIndex < TRACKER_SAVE_RETRY_DELAYS.length) {
+          changes.retries = nextRetryIndex + 1
+          const newer = trackerPendingChanges.get(key)
+          if (newer) {
+            if (newer.tags === null) newer.tags = changes.tags
+            for (const [shotRef, patch] of changes.shots) {
+              if (!newer.shots.has(shotRef)) newer.shots.set(shotRef, patch)
+            }
+            newer.retries = Math.max(Number(newer.retries || 0), changes.retries)
+          } else {
+            trackerPendingChanges.set(key, changes)
           }
+          retryDelay = TRACKER_SAVE_RETRY_DELAYS[nextRetryIndex]
         } else {
-          trackerPendingChanges.set(key, changes)
+          notify(`Could not save tracker changes: ${getApiErrorMessage(error, 'Try again when connected.')}`, { tone: 'error' })
         }
-        retry = true
       }
     } finally {
       trackerSaving.value = false
       if (trackerPendingChanges.size) {
         clearTimeout(trackerSaveTimer)
-        trackerSaveTimer = setTimeout(flushTrackerSave, retry ? 1000 : TRACKER_SAVE_DEBOUNCE)
+        trackerSaveTimer = setTimeout(flushTrackerSave, retryDelay ?? TRACKER_SAVE_DEBOUNCE)
       }
     }
   }
 
   async function forceTrackerSave() {
     if (trackerSaveTimer) clearTimeout(trackerSaveTimer)
+    for (const pending of trackerPendingChanges.values()) pending.retries = 0
     await flushTrackerSave()
   }
 
@@ -786,7 +798,11 @@ export function useTrackerListController(ctx) {
         )
         invalidateTrackerPayloads(userId, projectId)
         if (ctx.currentTracker.value === tracker && ctx.currentProject.value?.id === projectId) {
-          await ctx.loadTrackerActivity(trackerRef)
+          if (typeof ctx.refreshTrackerDetailsIfOpen === 'function') {
+            await ctx.refreshTrackerDetailsIfOpen(trackerRef, { stats: false, activity: true })
+          } else {
+            await ctx.loadTrackerActivity(trackerRef)
+          }
         }
       }
     } catch (error) {
@@ -828,12 +844,22 @@ export function useTrackerListController(ctx) {
   watch(ctx.currentTracker, (newTracker) => {
     if (!newTracker) return
 
-    ctx.loadTrackerBriefPreviews?.(newTracker)
+    if (ctx.showTrackerBriefPreview?.value !== false) {
+      ctx.loadTrackerBriefPreviews?.(newTracker)
+    }
     repairMissingCategories()
     resetSelectionState()
     closeTrackerUi()
     closeContextMenu()
   })
+
+  if (ctx.showTrackerBriefPreview) {
+    watch(ctx.showTrackerBriefPreview, (enabled) => {
+      if (enabled && ctx.currentTracker.value) {
+        ctx.loadTrackerBriefPreviews?.(ctx.currentTracker.value)
+      }
+    })
+  }
 
   const trackerIdentityKey = computed(() => {
     if (!ctx.currentProject.value || !ctx.currentTracker.value) return ''

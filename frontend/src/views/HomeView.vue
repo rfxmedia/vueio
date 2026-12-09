@@ -310,8 +310,8 @@
 
 <script setup>
 import VMediaThumbnail from '../components/media/VMediaThumbnail.vue'
-import { computed, onMounted, ref } from 'vue'
-import api from '../lib/api'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import api, { isCanceledRequest } from '../lib/api'
 import { getTrackerEventColor, getTrackerEventIcon, getTrackerStatusLabel as formatStatus } from '../lib/trackerCatalogs'
 import { useActivityStore } from '../ownership/activity'
 import { useAppChromeStore } from '../ownership/appChrome'
@@ -477,29 +477,38 @@ function activityDateTime(item) {
   return editDateTime(item?.created_at)
 }
 
+const unmountController = new AbortController()
+
 async function loadAssignedWork() {
   assignedWorkLoading.value = true
   assignedWorkError.value = false
   try {
-    const { data } = await api.get('/api/home/assigned-edits')
+    const { data } = await api.get('/api/home/assigned-edits', { signal: unmountController.signal })
+    if (unmountController.signal.aborted) return
     assignedWorkProjects.value = Array.isArray(data?.projects) ? data.projects : []
-  } catch {
+  } catch (error) {
+    if (isCanceledRequest(error, unmountController.signal)) return
     assignedWorkProjects.value = []
     assignedWorkError.value = true
   } finally {
-    assignedWorkLoading.value = false
+    if (!unmountController.signal.aborted) assignedWorkLoading.value = false
   }
 }
 
 async function loadRecentItems() {
   recentLoading.value = true
   try {
-    const { data } = await api.get('/api/recently-viewed', { params: { limit: 6 } })
+    const { data } = await api.get('/api/recently-viewed', {
+      params: { limit: 6 },
+      signal: unmountController.signal,
+    })
+    if (unmountController.signal.aborted) return
     recentItems.value = Array.isArray(data?.items) ? data.items : []
-  } catch {
+  } catch (error) {
+    if (isCanceledRequest(error, unmountController.signal)) return
     recentItems.value = []
   } finally {
-    recentLoading.value = false
+    if (!unmountController.signal.aborted) recentLoading.value = false
   }
 }
 
@@ -508,12 +517,15 @@ async function loadActivity() {
   try {
     const { data } = await api.get('/api/notifications/feed', {
       params: { limit: 5, calendar_days: 14 },
+      signal: unmountController.signal,
     })
+    if (unmountController.signal.aborted) return
     activityItems.value = Array.isArray(data?.items) ? data.items.slice(0, 5) : []
-  } catch {
+  } catch (error) {
+    if (isCanceledRequest(error, unmountController.signal)) return
     activityItems.value = []
   } finally {
-    activityLoading.value = false
+    if (!unmountController.signal.aborted) activityLoading.value = false
   }
 }
 
@@ -566,6 +578,10 @@ function activityContext(item) {
 
 onMounted(() => {
   void Promise.all([loadAssignedWork(), loadRecentItems(), loadActivity()])
+})
+
+onBeforeUnmount(() => {
+  unmountController.abort()
 })
 </script>
 

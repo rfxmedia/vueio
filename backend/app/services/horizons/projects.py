@@ -18,7 +18,7 @@ from app.models import (
     MediaAsset,
 )
 from app.services.naming import slugify
-from app.services.media_assets import unavailable_project_media_query
+from app.services.media_assets import media_asset_reference_clause, unavailable_project_media_query
 from app.services.project_permissions import make_project_path_smb_mutable
 from app.services.projects import (
     configured_project_storage_roots,
@@ -65,18 +65,88 @@ def list_horizon_projects(db: Session, *, include_deleted: bool = False) -> list
     return query.order_by(HorizonProject.created_at.asc()).all()
 
 
-def _project_storage_available(project: HorizonProject) -> bool:
+def _project_storage_status(
+    project: HorizonProject,
+    *,
+    mount_ro_cache: dict[str, bool] | None = None,
+) -> tuple[bool, bool]:
+    """Return (storage_available, storage_read_only) with one root resolution."""
     try:
         root = resolve_project_root(project)
-        return root.is_dir() and os.access(root, os.R_OK | os.X_OK)
-    except (HTTPException, OSError):
-        return False
+    except HTTPException:
+        return False, True
+    try:
+        available = root.is_dir() and os.access(root, os.R_OK | os.X_OK)
+    except OSError:
+        return False, True
+    if not available:
+        return False, True
+
+    root_key = str(getattr(project, 'storage_root', None) or 'data').strip().lower()
+    if mount_ro_cache is not None:
+        mount_ro = mount_ro_cache.get(root_key)
+        if mount_ro is None:
+            try:
+                mount_ro = bool(os.statvfs(root).f_flag & getattr(os, 'ST_RDONLY', 1))
+            except OSError:
+                mount_ro = True
+            mount_ro_cache[root_key] = mount_ro
+        try:
+            read_only = mount_ro or not os.access(root, os.W_OK)
+        except OSError:
+            read_only = True
+        return True, read_only
+
+    return True, storage_location_is_read_only(root)
+
+
+def _project_storage_available(project: HorizonProject) -> bool:
+    available, _read_only = _project_storage_status(project)
+    return available
 
 
 def _unavailable_project_files(query):
     # Count file locations, not the number of historical generations at them.
     # Scope stays part of the key: equal names in different roots are not peers.
     return query.with_entities(MediaAsset.storage_scope, MediaAsset.file_path).distinct()
+
+
+def _format_horizon_project_payload(
+    project: HorizonProject,
+    *,
+    access_role: str | None,
+    tracker_count: int,
+    shot_count: int,
+    version_count: int,
+    unavailable_asset_count: int,
+    storage_available: bool,
+    storage_read_only: bool,
+) -> dict:
+    return {
+        'id': project.id,
+        'slug': project.slug,
+        'title': project.title,
+        'description': project.description,
+        'status': project.status,
+        'visibility': project.visibility,
+        'created_by': project.created_by,
+        'created_at': project.created_at,
+        'updated_at': project.updated_at,
+        'due_date': project.due_date,
+        'thumbnail_path': project.thumbnail_path,
+        'storage_root': project.storage_root or 'data',
+        'storage_path': project.storage_path or project.id,
+        'storage_read_only': storage_read_only,
+        'storage_available': storage_available,
+        'uses_internal_storage': (project.storage_root or 'data') == 'data',
+        'tracker_count': int(tracker_count),
+        'shot_count': int(shot_count),
+        'version_count': int(version_count),
+        'unavailable_asset_count': int(unavailable_asset_count),
+        'has_offline_media': bool(unavailable_asset_count) or not storage_available,
+        'source': 'horizons_db',
+        'access_role': access_role,
+    }
 
 
 def serialize_horizon_project(db: Session, project: HorizonProject, user: dict | None = None, access_role: str | None = None) -> dict:
@@ -102,38 +172,176 @@ def serialize_horizon_project(db: Session, project: HorizonProject, user: dict |
         shot_count = db.query(func.count(HorizonShot.id)).filter(HorizonShot.project_id == project.id).scalar() or 0
         version_count = db.query(func.count(HorizonShotVersion.id)).filter(HorizonShotVersion.project_id == project.id).scalar() or 0
 
-    storage_available = _project_storage_available(project)
+    storage_available, storage_read_only = _project_storage_status(project)
     unavailable_asset_count = _unavailable_project_files(unavailable_project_media_query(db, project.id)).count()
 
-    return {
-        'id': project.id,
-        'slug': project.slug,
-        'title': project.title,
-        'description': project.description,
-        'status': project.status,
-        'visibility': project.visibility,
-        'created_by': project.created_by,
-        'created_at': project.created_at,
-        'updated_at': project.updated_at,
-        'due_date': project.due_date,
-        'thumbnail_path': project.thumbnail_path,
-        'storage_root': project.storage_root or 'data',
-        'storage_path': project.storage_path or project.id,
-        'storage_read_only': not storage_available or project_storage_is_read_only(project),
-        'storage_available': storage_available,
-        'uses_internal_storage': (project.storage_root or 'data') == 'data',
-        'tracker_count': int(tracker_count),
-        'shot_count': int(shot_count),
-        'version_count': int(version_count),
-        'unavailable_asset_count': int(unavailable_asset_count),
-        'has_offline_media': bool(unavailable_asset_count) or not storage_available,
-        'source': 'horizons_db',
-        'access_role': access_role,
-    }
+    return _format_horizon_project_payload(
+        project,
+        access_role=access_role,
+        tracker_count=int(tracker_count),
+        shot_count=int(shot_count),
+        version_count=int(version_count),
+        unavailable_asset_count=int(unavailable_asset_count),
+        storage_available=storage_available,
+        storage_read_only=storage_read_only,
+    )
 
 
-def list_horizon_project_summaries(db: Session) -> list[dict]:
-    return [serialize_horizon_project(db, project) for project in list_horizon_projects(db)]
+def _serialize_horizon_projects_batch(
+    db: Session,
+    projects: list[HorizonProject],
+    *,
+    user: dict | None = None,
+) -> list[dict]:
+    if not projects:
+        return []
+
+    from .team import _horizon_shot_assignment_clause, _subject_candidates_for_user, is_restricted_horizon_artist
+
+    project_ids = [project.id for project in projects]
+    access_role_by_project: dict[str, str | None] = {}
+    if user is None:
+        access_role_by_project = {project.id: None for project in projects}
+    elif is_admin_user(user):
+        access_role_by_project = {
+            project.id: None if is_deleted_horizon_project(project) else 'admin'
+            for project in projects
+        }
+    elif not has_app_access(user, 'project_manager'):
+        access_role_by_project = {project.id: None for project in projects}
+    else:
+        subjects = _subject_candidates_for_user(user)
+        owner_candidates = {value for _stype, value in subjects}
+        grant_roles: dict[str, str] = {}
+        if subjects:
+            for project_id, role in (
+                db.query(HorizonProjectGrant.project_id, HorizonProjectGrant.role)
+                .filter(HorizonProjectGrant.project_id.in_(project_ids))
+                .filter(tuple_(HorizonProjectGrant.subject_type, HorizonProjectGrant.subject_id).in_(subjects))
+                .all()
+            ):
+                prev = grant_roles.get(project_id)
+                if prev is None or ROLE_RANK.get(role, 0) > ROLE_RANK.get(prev, 0):
+                    grant_roles[project_id] = role
+        for project in projects:
+            if is_deleted_horizon_project(project):
+                access_role_by_project[project.id] = None
+            elif project.created_by and project.created_by in owner_candidates:
+                access_role_by_project[project.id] = 'owner'
+            else:
+                access_role_by_project[project.id] = grant_roles.get(project.id)
+
+    unrestricted_ids = [
+        project.id
+        for project in projects
+        if not is_restricted_horizon_artist(user, access_role_by_project[project.id])
+    ]
+    restricted_ids = [
+        project.id
+        for project in projects
+        if is_restricted_horizon_artist(user, access_role_by_project[project.id])
+    ]
+
+    tracker_counts: dict[str, int] = {}
+    shot_counts: dict[str, int] = {}
+    version_counts: dict[str, int] = {}
+
+    if unrestricted_ids:
+        tracker_counts.update({
+            pid: int(count or 0)
+            for pid, count in (
+                db.query(HorizonTracker.project_id, func.count(HorizonTracker.id))
+                .filter(HorizonTracker.project_id.in_(unrestricted_ids))
+                .group_by(HorizonTracker.project_id)
+                .all()
+            )
+        })
+        shot_counts.update({
+            pid: int(count or 0)
+            for pid, count in (
+                db.query(HorizonShot.project_id, func.count(HorizonShot.id))
+                .filter(HorizonShot.project_id.in_(unrestricted_ids))
+                .group_by(HorizonShot.project_id)
+                .all()
+            )
+        })
+        version_counts.update({
+            pid: int(count or 0)
+            for pid, count in (
+                db.query(HorizonShotVersion.project_id, func.count(HorizonShotVersion.id))
+                .filter(HorizonShotVersion.project_id.in_(unrestricted_ids))
+                .group_by(HorizonShotVersion.project_id)
+                .all()
+            )
+        })
+
+    if restricted_ids:
+        subject_ids = {value for _stype, value in _subject_candidates_for_user(user)}
+        if subject_ids:
+            visible_shot_rows = (
+                db.query(HorizonShot.project_id, HorizonShot.tracker_id, HorizonShot.id)
+                .filter(HorizonShot.project_id.in_(restricted_ids))
+                .filter(HorizonShot.archived_at.is_(None))
+                .filter(_horizon_shot_assignment_clause(subject_ids))
+                .all()
+            )
+            trackers_by_project: dict[str, set[str]] = {}
+            visible_shot_ids: list[str] = []
+            for pid, tid, sid in visible_shot_rows:
+                trackers_by_project.setdefault(pid, set()).add(tid)
+                shot_counts[pid] = shot_counts.get(pid, 0) + 1
+                visible_shot_ids.append(sid)
+            for pid, tids in trackers_by_project.items():
+                tracker_counts[pid] = len(tids)
+            if visible_shot_ids:
+                chunk_size = 500
+                for start in range(0, len(visible_shot_ids), chunk_size):
+                    chunk = visible_shot_ids[start:start + chunk_size]
+                    for pid, count in (
+                        db.query(HorizonShotVersion.project_id, func.count(HorizonShotVersion.id))
+                        .filter(HorizonShotVersion.project_id.in_(restricted_ids))
+                        .filter(HorizonShotVersion.shot_id.in_(chunk))
+                        .group_by(HorizonShotVersion.project_id)
+                        .all()
+                    ):
+                        version_counts[pid] = version_counts.get(pid, 0) + int(count or 0)
+
+    unavailable_counts: dict[str, int] = {}
+    unavail_rows = (
+        db.query(MediaAsset.project_id, MediaAsset.storage_scope, MediaAsset.file_path)
+        .filter(
+            MediaAsset.project_id.in_(project_ids),
+            MediaAsset.unavailable_at.isnot(None),
+            or_(
+                MediaAsset.unavailable_reason.is_(None),
+                MediaAsset.unavailable_reason.notin_([
+                    'replaced', 'external_signature_mismatch', 'duplicate_active_generation',
+                    'deleted', 'project_deleted',
+                ]),
+                media_asset_reference_clause(db),
+            ),
+        )
+        .distinct()
+        .all()
+    )
+    for pid, _scope, _file_path in unavail_rows:
+        unavailable_counts[pid] = unavailable_counts.get(pid, 0) + 1
+
+    mount_ro_cache: dict[str, bool] = {}
+    results: list[dict] = []
+    for project in projects:
+        storage_available, storage_read_only = _project_storage_status(project, mount_ro_cache=mount_ro_cache)
+        results.append(_format_horizon_project_payload(
+            project,
+            access_role=access_role_by_project[project.id],
+            tracker_count=tracker_counts.get(project.id, 0),
+            shot_count=shot_counts.get(project.id, 0),
+            version_count=version_counts.get(project.id, 0),
+            unavailable_asset_count=unavailable_counts.get(project.id, 0),
+            storage_available=storage_available,
+            storage_read_only=storage_read_only,
+        ))
+    return results
 
 
 def list_unavailable_project_media(db: Session, project_id: str, *, limit: int = 100) -> dict:
@@ -282,7 +490,11 @@ def list_visible_horizon_projects(db: Session, user: dict, auth_mode: str | None
 
 
 def list_visible_horizon_project_summaries(db: Session, user: dict, auth_mode: str | None = None) -> list[dict]:
-    return [serialize_horizon_project(db, project, user=user) for project in list_visible_horizon_projects(db, user, auth_mode=auth_mode)]
+    return _serialize_horizon_projects_batch(
+        db,
+        list_visible_horizon_projects(db, user, auth_mode=auth_mode),
+        user=user,
+    )
 
 
 def list_horizon_project_grants(db: Session, project_id: str) -> list[HorizonProjectGrant]:
@@ -365,7 +577,7 @@ def create_horizon_project(
             raise HTTPException(status_code=409, detail='Selected project folder is not a folder')
         use_existing_project_folder = target.is_dir()
     else:
-        target = resolve_storage_location(requested_root, final_storage_path)
+        target = resolve_storage_location(requested_root, final_storage_path, force_check=True)
 
     project = HorizonProject(
         id=project_id,
@@ -477,8 +689,8 @@ def update_horizon_project(
 
 def ensure_horizon_project_runtime_dir(db: Session, project_id: str) -> Path:
     project = get_horizon_project(db, project_id)
-    project_dir = resolve_project_root(project)
-    if project_storage_is_read_only(project):
+    project_dir = resolve_project_root(project, force_check=True)
+    if storage_location_is_read_only(project_dir):
         raise HTTPException(status_code=409, detail='This project storage location is read-only')
     try:
         project_dir.mkdir(parents=True)
@@ -492,7 +704,7 @@ def ensure_horizon_project_runtime_dir(db: Session, project_id: str) -> Path:
 
 def require_horizon_project_writable(db: Session, project_id: str) -> HorizonProject:
     project = get_horizon_project(db, project_id)
-    if project_storage_is_read_only(project):
+    if project_storage_is_read_only(project, force_check=True):
         raise HTTPException(status_code=409, detail='This project storage location is read-only')
     return project
 

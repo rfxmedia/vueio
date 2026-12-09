@@ -546,8 +546,10 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { VModal, VModalHeader, VTabs } from '../primitives'
+import { useDocumentVisible } from '../../composables/useDocumentVisible'
+import { registerTrackerDetailsPanel } from '../../composables/useTrackerWorkspaceController'
 import {
   formatActivityAbsoluteTimestamp as absoluteTimestamp,
   formatActivityRelativeTimestamp as relativeTimestamp,
@@ -614,10 +616,12 @@ const REGION_NAMES = typeof Intl?.DisplayNames === 'function'
 
 const ACTIVITY_FILTERS = TRACKER_ACTIVITY_FILTERS
 
+const documentVisible = useDocumentVisible()
 const panelMode = ref('overview')
 const activityFilter = ref('all')
 const viewFilter = ref('all')
 let viewRefreshTimer = null
+let releaseDetailsPanel = () => {}
 
 watch(
   () => props.currentTracker?.id,
@@ -648,16 +652,25 @@ async function refreshTrackerViews() {
 }
 
 watch(
-  [panelMode, () => props.isAdmin],
-  ([mode, admin]) => {
+  [panelMode, () => props.isAdmin, documentVisible],
+  ([mode, admin, visible]) => {
     stopViewRefresh()
-    if (mode !== 'views' || !admin) return
+    if (mode !== 'views' || !admin || !visible) return
     void refreshTrackerViews()
-    viewRefreshTimer = window.setInterval(() => void refreshTrackerViews(), VIEW_REFRESH_MS)
+    viewRefreshTimer = window.setInterval(() => {
+      if (documentVisible.value) void refreshTrackerViews()
+    }, VIEW_REFRESH_MS)
   },
 )
 
-onBeforeUnmount(stopViewRefresh)
+onMounted(() => {
+  releaseDetailsPanel = registerTrackerDetailsPanel()
+})
+
+onBeforeUnmount(() => {
+  stopViewRefresh()
+  releaseDetailsPanel()
+})
 
 // ─── Derived stats ─────────────────────────────────────────────────────
 const totalShots = computed(() => Number(props.trackerStats?.totalShots || props.currentTracker?.shots?.length || 0))

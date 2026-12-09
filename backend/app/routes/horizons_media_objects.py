@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Cookie, Depends, File, Header, HTTPException, Query, Request, Response, UploadFile
@@ -67,10 +68,10 @@ def horizons_comparison_status(project_id: str, version_id: str, other_id: str, 
 
 
 @router.api_route('/api/horizons/projects/{project_id}/shot-versions/{version_id}/comparison/{other_id}/file', methods=['GET', 'HEAD'])
-def horizons_comparison_file(project_id: str, version_id: str, other_id: str,
+def horizons_comparison_file(project_id: str, version_id: str, other_id: str, request: Request,
                             vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     pair, _owner = _authorized_comparison(project_id, version_id, other_id, vueio_session, x_vueio_agent_key, db)
-    return comparison_file(pair)
+    return comparison_file(pair, request=request)
 
 
 @router.post('/api/horizons/projects/{project_id}/shot-versions/{version_id}/comparison/{other_id}/export', summary='Export a version comparison', openapi_extra=EXPORT_OPENAPI)
@@ -109,10 +110,10 @@ def horizons_comparison_export_status(project_id: str, version_id: str, other_id
 
 @router.get('/api/horizons/projects/{project_id}/shot-versions/{version_id}/comparison/{other_id}/export/{token}/file')
 @router.head('/api/horizons/projects/{project_id}/shot-versions/{version_id}/comparison/{other_id}/export/{token}/file')
-def horizons_comparison_export_file(project_id: str, version_id: str, other_id: str, token: str,
+def horizons_comparison_export_file(project_id: str, version_id: str, other_id: str, token: str, request: Request,
                                     vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     pair, owner = _authorized_comparison(project_id, version_id, other_id, vueio_session, x_vueio_agent_key, db)
-    return comparison_file(resolve_export(pair, owner, token), filename='comparison.mp4')
+    return comparison_file(resolve_export(pair, owner, token), filename='comparison.mp4', request=request)
 
 
 def _auth_ctx(vueio_session: str | None, x_vueio_agent_key: str | None):
@@ -141,6 +142,7 @@ def _build_horizons_object_payload(
     detail: str,
     user=None,
     access_role: str | None = None,
+    include_metadata: bool = False,
 ):
     return object_payload_tuple(resolve_horizons_object_auth(
         db,
@@ -150,6 +152,7 @@ def _build_horizons_object_payload(
         detail=detail,
         user=user,
         access_role=access_role,
+        include_metadata=include_metadata,
     ))
 
 
@@ -169,13 +172,14 @@ def get_horizons_media_asset_file_info(project_id: str, asset_id: str, vueio_ses
         detail='Horizons media asset not found',
         user=user,
         access_role=access_role,
+        include_metadata=True,
     )
     return {**payload, 'network_path': file_network_path(db, user, full_path)}
 
 
 @router.get('/api/horizons/projects/{project_id}/media-assets/{asset_id}/stream')
 @router.get('/api/horizons/projects/{project_id}/media-assets/{asset_id}/file')
-def stream_horizons_media_asset(project_id: str, asset_id: str, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+def stream_horizons_media_asset(project_id: str, asset_id: str, request: Request, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     user, access_role = _require_horizons_media_viewer(project_id, vueio_session, x_vueio_agent_key, db)
     return stream_object_file(
         lambda: _build_horizons_object_payload(
@@ -188,6 +192,7 @@ def stream_horizons_media_asset(project_id: str, asset_id: str, vueio_session: s
         ),
         db,
         not_found_detail='Horizons media asset file not found',
+        request=request,
     )
 
 
@@ -222,7 +227,7 @@ def hls_manifest_horizons_media_asset(project_id: str, asset_id: str, vueio_sess
 
 
 @router.get('/api/horizons/projects/{project_id}/media-assets/{asset_id}/hls/asset/{asset_path:path}')
-def hls_asset_horizons_media_asset(project_id: str, asset_id: str, asset_path: str, hls_generation: str | None = None, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+def hls_asset_horizons_media_asset(project_id: str, asset_id: str, asset_path: str, request: Request, hls_generation: str | None = None, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     user, access_role = _require_horizons_media_viewer(project_id, vueio_session, x_vueio_agent_key, db)
     return get_object_hls_asset(
         lambda: _build_horizons_object_payload(
@@ -236,17 +241,17 @@ def hls_asset_horizons_media_asset(project_id: str, asset_id: str, asset_path: s
         asset_path=asset_path,
         build_asset_url=HlsRouteBuilder(f'/api/horizons/projects/{project_id}/media-assets/{asset_id}/hls/asset'),
         hls_generation=hls_generation,
+        request=request,
     )
 
 
 @router.head('/api/horizons/projects/{project_id}/media-assets/{asset_id}/thumbnail')
 @router.get('/api/horizons/projects/{project_id}/media-assets/{asset_id}/thumbnail', summary='Get a media file thumbnail')
-def thumbnail_horizons_media_asset(project_id: str, asset_id: str, cached_only: bool = False, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+def thumbnail_horizons_media_asset(project_id: str, asset_id: str, request: Request, cached_only: bool = False, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     """Return a thumbnail image of a project media file.
 
-    For an image file, returns the image itself. When a video has no thumbnail
-    yet, one is made in the background and a placeholder is returned. With
-    `cached_only` true, no new thumbnail is made.
+    When a thumbnail is not ready yet, one is made in the background and 202
+    is returned. With `cached_only` true, no new thumbnail is made.
     """
     user, access_role = _require_horizons_media_viewer(project_id, vueio_session, x_vueio_agent_key, db)
     return get_object_thumbnail(
@@ -261,6 +266,7 @@ def thumbnail_horizons_media_asset(project_id: str, asset_id: str, cached_only: 
         db,
         not_found_detail='Horizons media asset file not found',
         queue_missing=not cached_only,
+        request=request,
     )
 
 
@@ -268,19 +274,22 @@ def thumbnail_horizons_media_asset(project_id: str, asset_id: str, cached_only: 
 async def set_horizons_media_asset_thumbnail(project_id: str, asset_id: str, file: UploadFile = File(...), vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     """Replace the thumbnail of a project media file with an uploaded image.
 
-    The image can be up to 20 MB. It is resized and saved as a JPEG. The media
-    file does not change. Image files keep showing the image itself.
+    The image can be up to 20 MB. It is resized and saved as a WebP thumbnail.
+    The media file does not change.
     """
-    user, access_role = _require_horizons_media_editor(project_id, vueio_session, x_vueio_agent_key, db)
-    return await set_object_thumbnail(
-        lambda: _build_horizons_object_payload(
+    def _resolve():
+        user, access_role = _require_horizons_media_editor(project_id, vueio_session, x_vueio_agent_key, db)
+        return _build_horizons_object_payload(
             db,
             project_id,
             asset_id=asset_id,
             detail='Horizons media asset not found',
             user=user,
             access_role=access_role,
-        ),
+        )
+
+    return await set_object_thumbnail(
+        _resolve,
         file=file,
         not_found_detail='Horizons media asset file not found',
     )
@@ -289,7 +298,7 @@ async def set_horizons_media_asset_thumbnail(project_id: str, asset_id: str, fil
 @router.get('/api/horizons/projects/{project_id}/media-assets/{asset_id}/download')
 def download_horizons_media_asset(project_id: str, asset_id: str, request: Request, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     user, access_role = _require_horizons_media_viewer(project_id, vueio_session, x_vueio_agent_key, db)
-    full_path, _cache_key, payload = _build_horizons_object_payload(
+    resolved = resolve_horizons_object_auth(
         db,
         project_id,
         asset_id=asset_id,
@@ -297,8 +306,10 @@ def download_horizons_media_asset(project_id: str, asset_id: str, request: Reque
         user=user,
         access_role=access_role,
     )
+    full_path = resolved.full_path
+    canonical_path = resolved.canonical_path or ''
     return serve_download(
-        media_target(full_path, _cache_key, metadata_payload=payload),
+        media_target(full_path, resolved.cache_identity),
         db,
         request=request,
         audit=DownloadAuditSpec({
@@ -308,9 +319,9 @@ def download_horizons_media_asset(project_id: str, asset_id: str, request: Reque
             'event_type': 'download_file',
             'resource_type': 'media_asset',
             'resource_id': asset_id,
-            'resource_name': payload.get('name') or (full_path.name if full_path else asset_id),
+            'resource_name': (full_path.name if full_path else None) or (Path(canonical_path).name if canonical_path else asset_id),
             'filename': full_path.name if full_path else None,
-            'paths': [payload.get('path') or ''],
+            'paths': [canonical_path],
             'size_bytes': full_path.stat().st_size if full_path and full_path.is_file() else None,
             'metadata': {'access_role': access_role},
         }),
@@ -335,13 +346,14 @@ def get_horizons_shot_version_file_info(project_id: str, version_id: str, vueio_
         detail='Horizons shot version not found',
         user=user,
         access_role=access_role,
+        include_metadata=True,
     )
     return {**payload, 'network_path': file_network_path(db, user, full_path)}
 
 
 @router.get('/api/horizons/projects/{project_id}/shot-versions/{version_id}/stream')
 @router.get('/api/horizons/projects/{project_id}/shot-versions/{version_id}/file')
-def stream_horizons_shot_version(project_id: str, version_id: str, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+def stream_horizons_shot_version(project_id: str, version_id: str, request: Request, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     user, access_role = _require_horizons_media_viewer(project_id, vueio_session, x_vueio_agent_key, db)
     return stream_object_file(
         lambda: _build_horizons_object_payload(
@@ -354,6 +366,7 @@ def stream_horizons_shot_version(project_id: str, version_id: str, vueio_session
         ),
         db,
         not_found_detail='Horizons shot version file not found',
+        request=request,
     )
 
 
@@ -388,7 +401,7 @@ def hls_manifest_horizons_shot_version(project_id: str, version_id: str, vueio_s
 
 
 @router.get('/api/horizons/projects/{project_id}/shot-versions/{version_id}/hls/asset/{asset_path:path}')
-def hls_asset_horizons_shot_version(project_id: str, version_id: str, asset_path: str, hls_generation: str | None = None, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+def hls_asset_horizons_shot_version(project_id: str, version_id: str, asset_path: str, request: Request, hls_generation: str | None = None, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     user, access_role = _require_horizons_media_viewer(project_id, vueio_session, x_vueio_agent_key, db)
     return get_object_hls_asset(
         lambda: _build_horizons_object_payload(
@@ -402,12 +415,13 @@ def hls_asset_horizons_shot_version(project_id: str, version_id: str, asset_path
         asset_path=asset_path,
         build_asset_url=HlsRouteBuilder(f'/api/horizons/projects/{project_id}/shot-versions/{version_id}/hls/asset'),
         hls_generation=hls_generation,
+        request=request,
     )
 
 
 @router.get('/api/horizons/projects/{project_id}/shot-versions/{version_id}/scrub', summary='Get a version scrub sheet')
-def scrub_horizons_shot_version(project_id: str, version_id: str, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Return one JPEG with 30 small frames of a video version, for scrubbing.
+def scrub_horizons_shot_version(project_id: str, version_id: str, request: Request, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+    """Return one sprite sheet with 30 small frames of a video version, for scrubbing.
 
     The frames are evenly spaced, in 6 columns and 5 rows of 320 by 180
     pixels. While the sheet is being made, the response is 202; try again
@@ -424,17 +438,17 @@ def scrub_horizons_shot_version(project_id: str, version_id: str, vueio_session:
             access_role=access_role,
         ),
         db,
+        request=request,
     )
 
 
 @router.head('/api/horizons/projects/{project_id}/shot-versions/{version_id}/thumbnail')
 @router.get('/api/horizons/projects/{project_id}/shot-versions/{version_id}/thumbnail', summary='Get a shot version thumbnail')
-def thumbnail_horizons_shot_version(project_id: str, version_id: str, cached_only: bool = False, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
+def thumbnail_horizons_shot_version(project_id: str, version_id: str, request: Request, cached_only: bool = False, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     """Return a thumbnail image of a shot version.
 
-    For an image file, returns the image itself. When a video has no thumbnail
-    yet, one is made in the background and a placeholder is returned. With
-    `cached_only` true, no new thumbnail is made.
+    When a thumbnail is not ready yet, one is made in the background and 202
+    is returned. With `cached_only` true, no new thumbnail is made.
     """
     user, access_role = _require_horizons_media_viewer(project_id, vueio_session, x_vueio_agent_key, db)
     return get_object_thumbnail(
@@ -449,6 +463,7 @@ def thumbnail_horizons_shot_version(project_id: str, version_id: str, cached_onl
         db,
         not_found_detail='Horizons shot version file not found',
         queue_missing=not cached_only,
+        request=request,
     )
 
 
@@ -511,19 +526,22 @@ def frame_horizons_media_asset(project_id: str, asset_id: str, time: float | Non
 async def set_horizons_shot_version_thumbnail(project_id: str, version_id: str, file: UploadFile = File(...), vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     """Replace the thumbnail of a shot version with an uploaded image.
 
-    The image can be up to 20 MB. It is resized and saved as a JPEG. The media
-    file does not change. Image versions keep showing the image itself.
+    The image can be up to 20 MB. It is resized and saved as a WebP thumbnail.
+    The media file does not change.
     """
-    user, access_role = _require_horizons_media_editor(project_id, vueio_session, x_vueio_agent_key, db)
-    return await set_object_thumbnail(
-        lambda: _build_horizons_object_payload(
+    def _resolve():
+        user, access_role = _require_horizons_media_editor(project_id, vueio_session, x_vueio_agent_key, db)
+        return _build_horizons_object_payload(
             db,
             project_id,
             version_id=version_id,
             detail='Horizons shot version not found',
             user=user,
             access_role=access_role,
-        ),
+        )
+
+    return await set_object_thumbnail(
+        _resolve,
         file=file,
         not_found_detail='Horizons shot version file not found',
     )
@@ -567,7 +585,7 @@ def set_horizons_shot_version_thumbnail_from_frame(project_id: str, version_id: 
 @router.get('/api/horizons/projects/{project_id}/shot-versions/{version_id}/download')
 def download_horizons_shot_version(project_id: str, version_id: str, request: Request, vueio_session: str | None = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     user, access_role = _require_horizons_media_viewer(project_id, vueio_session, x_vueio_agent_key, db)
-    full_path, _cache_key, payload = _build_horizons_object_payload(
+    resolved = resolve_horizons_object_auth(
         db,
         project_id,
         version_id=version_id,
@@ -575,9 +593,11 @@ def download_horizons_shot_version(project_id: str, version_id: str, request: Re
         user=user,
         access_role=access_role,
     )
+    full_path = resolved.full_path
+    canonical_path = resolved.canonical_path or ''
     download_name = tracker_version_download_name(db, version_id, full_path)
     return serve_download(
-        media_target(full_path, _cache_key, metadata_payload=payload),
+        media_target(full_path, resolved.cache_identity),
         db,
         request=request,
         audit=DownloadAuditSpec({
@@ -587,9 +607,9 @@ def download_horizons_shot_version(project_id: str, version_id: str, request: Re
             'event_type': 'download_file',
             'resource_type': 'shot_version',
             'resource_id': version_id,
-            'resource_name': payload.get('name') or (full_path.name if full_path else version_id),
+            'resource_name': (full_path.name if full_path else None) or (Path(canonical_path).name if canonical_path else version_id),
             'filename': download_name or (full_path.name if full_path else None),
-            'paths': [payload.get('path') or ''],
+            'paths': [canonical_path],
             'size_bytes': full_path.stat().st_size if full_path and full_path.is_file() else None,
             'metadata': {'access_role': access_role},
         }),
@@ -609,7 +629,8 @@ def model_horizons_object(project_id: str, request: Request, asset_id: str | Non
     target = resolve_horizons_object_auth(db, project_id, asset_id=asset_id, version_id=version_id,
                                          detail='Model not found', user=user, access_role=role)
     return serve_model(target.full_path, target.cache_identity, db, resource=resource, name=name, frame=frame,
-                       generation=generation, retry=request.method == 'POST', publisher=ROLE_RANK.get(role, 0) >= ROLE_RANK['editor'])
+                       generation=generation, retry=request.method == 'POST', publisher=ROLE_RANK.get(role, 0) >= ROLE_RANK['editor'],
+                       request=request)
 
 
 # Editors may set custom thumbnails, so they may also store rendered ones.

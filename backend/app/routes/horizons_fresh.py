@@ -24,7 +24,8 @@ from app.services.auth import (
 )
 from app.services.file_access import require_user_file_browser_read_access
 from app.services.horizons.projects import require_horizon_project_writable
-from app.services.horizons.team import revoke_horizon_project_grant_of_person
+from app.services.horizons.team import revoke_horizon_project_grant_of_person, serialize_horizon_shot_assignments
+from app.services.horizons.trackers import visible_horizon_tracker_shot_counts
 from app.services.media import MODEL_EXTENSIONS, is_image, is_video
 from app.services.media_resolution import resolve_media_target
 from app.services.upload_links import (
@@ -40,8 +41,7 @@ from app.services.uploads import (
     _transaction_lock,
     append_upload_chunk,
     create_project_upload_session,
-    find_upload_item,
-    get_authorized_upload_session,
+    get_authorized_upload_item,
     project_upload_scope,
     read_limited_upload_chunk,
     revalidate_project_upload_write_access,
@@ -60,13 +60,12 @@ from app.services.horizons_fresh import (
     remove_horizon_project_membership_for_user,
     get_horizon_tracker_by_ref,
     get_horizon_user_workspace_path,
-    get_horizon_shot_assignee_ids,
     grant_horizon_project_access,
     list_horizon_project_grants,
     list_horizon_shot_versions,
     list_horizon_trackers,
     list_visible_horizon_media_assets,
-    list_visible_horizon_projects,
+    list_visible_horizon_project_summaries,
     list_visible_horizon_shots,
     move_horizon_project_file,
     move_horizon_project_folder,
@@ -79,9 +78,6 @@ from app.services.horizons_fresh import (
     require_horizon_tracker_view_access,
     refresh_horizon_tracker_stats_cache,
     tracker_settings_for,
-    serialize_horizon_project,
-    serialize_horizon_shot_assignee,
-    serialize_horizon_shot_assignees,
     serialize_horizon_team_user,
     update_horizon_project,
     update_horizon_tracker,
@@ -114,9 +110,20 @@ def _horizons_shot_context(project_id: str, tracker, ctx, access_role: str, *, c
     )
 
 
-def _commit_horizons_shot_result(db: Session, result, project_id: str) -> None:
+def _commit_horizons_shot_result(
+    db: Session,
+    result,
+    project_id: str,
+    *,
+    recompute_duration: bool = True,
+) -> None:
     for tracker_id in result.stats_dirty_tracker_ids:
-        refresh_horizon_tracker_stats_cache(db, get_horizon_tracker_by_ref(db, project_id, tracker_id), commit=False)
+        refresh_horizon_tracker_stats_cache(
+            db,
+            get_horizon_tracker_by_ref(db, project_id, tracker_id),
+            commit=False,
+            recompute_duration=recompute_duration,
+        )
     db.commit()
     version_asset_ids = [version.media_asset_id for version in result.versions if version.media_asset_id]
     if version_asset_ids:
@@ -304,7 +311,9 @@ def _tracker_payload(tracker):
     }
 
 
-def _shot_payload(shot):
+def _shot_payload(shot, *, assignment: dict | None = None, db: Session | None = None):
+    if assignment is None:
+        assignment = serialize_horizon_shot_assignments(db, [shot])[shot.id]
     return {
         'id': shot.id,
         'shot_id': shot.shot_code,
@@ -315,15 +324,19 @@ def _shot_payload(shot):
         'status': shot.status,
         'category': shot.category,
         'tag': shot.category,
-        'assignee_user_ids': get_horizon_shot_assignee_ids(shot),
-        'assignees': serialize_horizon_shot_assignees(shot),
-        'assignee_user_id': shot.assignee_user_id,
-        'assignee': serialize_horizon_shot_assignee(shot),
+        **assignment,
         'latest_version_label': shot.latest_version_label,
         'latest_media_asset_id': shot.latest_media_asset_id,
         'created_at': shot.created_at,
         'updated_at': shot.updated_at,
     }
+
+
+def _shot_payloads(db: Session, shots: list) -> list[dict]:
+    if not shots:
+        return []
+    assignments = serialize_horizon_shot_assignments(db, shots)
+    return [_shot_payload(shot, assignment=assignments[shot.id]) for shot in shots]
 
 
 def _version_payload(version):
@@ -370,8 +383,7 @@ def get_horizons_projects(vueio_session: str = Cookie(None), x_vueio_agent_key: 
     projects_list returns the same projects, most recently updated first.
     """
     ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    projects = list_visible_horizon_projects(db, ctx.user, auth_mode=ctx.auth_mode)
-    return {'projects': [serialize_horizon_project(db, project, user=ctx.user) for project in projects]}
+    return {'projects': list_visible_horizon_project_summaries(db, ctx.user, auth_mode=ctx.auth_mode)}
 
 
 @router.post('/api/horizons/projects', summary='Create a project with a slug')
@@ -578,286 +590,6 @@ def get_horizons_media_assets(project_id: str, scope: str | None = None, kind: s
     return {'assets': [serialize_media_asset(asset) for asset in assets]}
 
 
-@router.post('/api/horizons/projects/{project_id}/media-assets/declare', deprecated=True, summary='Declare a media asset')
-def post_horizons_media_asset(project_id: str, data: HorizonMediaAssetDeclare, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Create a media asset record for an existing file without reading it.
-
-    The file must exist. A file in shared storage (scope media_root) must be
-    one you can open in the File Browser. Without a `content_hash` that
-    matches the file, Vue.io marks the record unavailable when it first reads
-    the file. For a file in the project folder, use
-    post_horizons_project_file_register.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    file_path = (data.file_path or '').strip().strip('/')
-    storage_scope = data.storage_scope
-    if not file_path:
-        raise HTTPException(status_code=400, detail='file_path is required')
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        file_path = require_horizon_user_workspace_path(db, project_id, ctx.user, file_path, allow_workspace_root=False)
-        if str(storage_scope or '').strip().lower() != 'project':
-            raise HTTPException(status_code=403, detail='Members with review access can only use media in their workspace')
-    full_path, _job_key, resolved_scope = resolve_media_target(file_path, project_id, storage_scope=storage_scope, db=db)
-    if not full_path or not full_path.is_file():
-        raise HTTPException(status_code=404, detail='File not found')
-    if resolved_scope == 'media_root':
-        # A file outside the project: only one this person may open in the File Browser.
-        require_user_file_browser_read_access(ctx.user, file_path)
-    asset = declare_media_asset(
-        db,
-        project_id,
-        file_path,
-        storage_scope=storage_scope,
-        content_hash=data.content_hash,
-        file_size=data.file_size,
-        modified_at=data.modified_at,
-    )
-    return serialize_media_asset(asset)
-
-
-@router.post('/api/horizons/projects/{project_id}/folders', deprecated=True, summary='Create project folders')
-def post_horizons_project_folder(project_id: str, data: HorizonProjectFolderCreate, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Create a folder in a project, with any missing parent folders.
-
-    If the folder exists, nothing changes.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    path = data.path
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        path = require_horizon_user_workspace_path(db, project_id, ctx.user, path)
-    result = create_horizon_project_folder(db, project_id, path)
-    return {'status': 'created', **result}
-
-
-@router.post('/api/horizons/projects/{project_id}/files/register', deprecated=True, summary='Register a project file')
-def post_horizons_project_file_register(project_id: str, data: HorizonProjectFileRegister, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Record a file in the project folder as a media asset.
-
-    Use the asset `id` as `media_asset_id` when you add a version. If the file
-    is already registered, Vue.io returns its record.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    file_path = data.file_path
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        file_path = require_horizon_user_workspace_path(db, project_id, ctx.user, file_path, allow_workspace_root=False)
-    asset = register_horizon_project_file(db, project_id, file_path)
-    return {'status': 'registered', 'asset': serialize_media_asset(asset)}
-
-
-@router.post('/api/horizons/projects/{project_id}/files/upload', deprecated=True)
-def post_horizons_project_file_upload(project_id: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    raise HTTPException(status_code=410, detail='Use the resumable project upload API')
-
-
-@router.put('/api/horizons/projects/{project_id}/files/rename', deprecated=True, summary='Rename a project file')
-def put_horizons_project_file_rename(project_id: str, data: HorizonProjectFileRename, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Rename a file in a project.
-
-    `new_name` is the full file name with its extension. Links in pages,
-    comments and shares change to the new path. rename_project_file also
-    renames folders.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    path = data.path
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        path = require_horizon_user_workspace_path(db, project_id, ctx.user, path, allow_workspace_root=False)
-    result = rename_horizon_project_file(db, project_id, path, new_name=data.new_name)
-    asset = result.pop('asset', None)
-    return {'status': 'renamed', **result, 'asset': serialize_media_asset(asset) if asset else None}
-
-
-@router.put('/api/horizons/projects/{project_id}/files/move', deprecated=True, summary='Move a project file')
-def put_horizons_project_file_move(project_id: str, data: HorizonProjectFileMove, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Move a file to another folder in the same project. It can also rename it.
-
-    Paths are relative to the project folder. Vue.io creates a missing target
-    folder. Links in pages, comments and shares change to the new path.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    source_path = data.path
-    target_folder = data.target_folder or ''
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        source_path = require_horizon_user_workspace_path(db, project_id, ctx.user, source_path, allow_workspace_root=False)
-        target_folder = require_horizon_user_workspace_path(db, project_id, ctx.user, target_folder)
-    result = move_horizon_project_file(
-        db,
-        project_id,
-        source_path,
-        target_folder=target_folder,
-        new_name=data.new_name,
-    )
-    asset = result.pop('asset', None)
-    return {'status': 'moved', **result, 'asset': serialize_media_asset(asset) if asset else None}
-
-
-@router.delete('/api/horizons/projects/{project_id}/files', deprecated=True, summary='Delete a project file')
-def delete_horizons_project_file(project_id: str, path: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Delete a file from a project and from disk. This is permanent.
-
-    `path` is relative to the project folder. Versions that use the file show it
-    as missing. This is the same as delete_project_file.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        path = require_horizon_user_workspace_path(db, project_id, ctx.user, path, allow_workspace_root=False)
-    result = delete_horizon_project_file(db, project_id, path)
-    return {'status': 'deleted', **result}
-
-
-@router.put('/api/horizons/projects/{project_id}/folders/rename', deprecated=True, summary='Rename a project folder')
-def put_horizons_project_folder_rename(project_id: str, data: HorizonProjectFolderRename, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Rename a folder in a project.
-
-    Media records and links in pages, comments and shares change to the new
-    path.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    path = data.path
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        path = require_horizon_user_workspace_path(db, project_id, ctx.user, path, allow_workspace_root=False)
-    if is_horizon_workspace_root_path(path):
-        raise HTTPException(status_code=400, detail='Workspace folders are protected')
-    result = rename_horizon_project_folder(db, project_id, path, new_name=data.new_name)
-    return {'status': 'renamed', **result}
-
-
-@router.put('/api/horizons/projects/{project_id}/folders/move', deprecated=True, summary='Move a project folder')
-def put_horizons_project_folder_move(project_id: str, data: HorizonProjectFolderMove, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Move a folder into another folder of the same project. It can also rename it.
-
-    Paths are relative to the project folder. A folder cannot move into itself.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    source_path = data.path
-    target_folder = data.target_folder or ''
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        source_path = require_horizon_user_workspace_path(db, project_id, ctx.user, source_path, allow_workspace_root=False)
-        target_folder = require_horizon_user_workspace_path(db, project_id, ctx.user, target_folder)
-    if is_horizon_workspace_root_path(source_path):
-        raise HTTPException(status_code=400, detail='Workspace folders are protected')
-    result = move_horizon_project_folder(
-        db,
-        project_id,
-        source_path,
-        target_folder=target_folder,
-        new_name=data.new_name,
-    )
-    return {'status': 'moved', **result}
-
-
-@router.delete('/api/horizons/projects/{project_id}/folders', deprecated=True, summary='Delete a project folder')
-def delete_horizons_project_folder(project_id: str, path: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Delete a project folder and all files in it from disk. This is permanent.
-
-    `path` is relative to the project folder. Versions that use these files show
-    them as missing.
-    """
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        path = require_horizon_user_workspace_path(db, project_id, ctx.user, path, allow_workspace_root=False)
-    if is_horizon_workspace_root_path(path):
-        raise HTTPException(status_code=400, detail='Workspace folders are protected')
-    result = delete_horizon_project_folder(db, project_id, path)
-    return {'status': 'deleted', **result}
-
-
-@router.get('/api/horizons/projects/{project_id}/trackers', deprecated=True)
-def get_horizons_trackers(project_id: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='viewer')
-    trackers = [_tracker_payload(tracker) for tracker in list_horizon_trackers(db, project_id)]
-    if is_restricted_horizon_artist(ctx.user, access_role):
-        visible_tracker_ids = {
-            tracker.id
-            for tracker in list_horizon_trackers(db, project_id)
-            if list_visible_horizon_shots(db, project_id, tracker_id=tracker.id, user=ctx.user, access_role=access_role)
-        }
-        trackers = [tracker for tracker in trackers if tracker['id'] in visible_tracker_ids]
-    return {'trackers': trackers}
-
-
-@router.post('/api/horizons/projects/{project_id}/trackers', deprecated=True)
-def post_horizons_tracker(project_id: str, data: HorizonTrackerCreate, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _require_project_content_management(db, project_id, ctx, required_role='owner')
-    tracker = create_horizon_tracker(db, project_id=project_id, name=data.name, slug=data.slug)
-    return _tracker_payload(tracker)
-
-
-@router.put('/api/horizons/projects/{project_id}/trackers/{tracker_id}', deprecated=True)
-def put_horizons_tracker(project_id: str, tracker_id: str, data: HorizonTrackerUpdate, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    if not data.model_fields_set:
-        raise HTTPException(status_code=400, detail='No tracker changes provided')
-    _require_project_content_management(db, project_id, ctx, required_role='owner')
-    tracker = update_horizon_tracker(
-        db,
-        project_id,
-        tracker_id,
-        name=data.name,
-        settings=data.settings,
-        fields_set=set(data.model_fields_set),
-        commit=False,
-    )
-    actor = build_tracker_event_actor(
-        user=ctx.user,
-        source='agent' if ctx.auth_mode == 'agent_key' else 'app',
-    )
-    create_tracker_event(
-        db,
-        project_id=project_id,
-        tracker_id=tracker.id,
-        event_type='tracker_updated',
-        actor_id=actor['actor_id'],
-        actor_name=actor['actor_name'] or 'Unknown',
-        source=actor['source'] or 'app',
-        payload={'fields': sorted(data.model_fields_set)},
-    )
-    db.commit()
-    return _tracker_payload(tracker)
-
-
-@router.get('/api/horizons/projects/{project_id}/trackers/{tracker_id}/shots', deprecated=True)
-def get_horizons_tracker_shots(project_id: str, tracker_id: str, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='viewer')
-    tracker = require_horizon_tracker_view_access(db, project_id, tracker_id, user=ctx.user, access_role=access_role)
-    return {'shots': [_shot_payload(shot) for shot in list_visible_horizon_shots(db, project_id, tracker_id=tracker.id, user=ctx.user, access_role=access_role)]}
-
-
-@router.post('/api/horizons/projects/{project_id}/trackers/{tracker_id}/shots', deprecated=True)
-def post_horizons_tracker_shot(project_id: str, tracker_id: str, data: HorizonShotCreate, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
-    if is_restricted_horizon_artist(ctx.user):
-        raise HTTPException(status_code=403, detail='Project content management access required')
-    tracker = get_horizon_tracker_by_ref(db, project_id, tracker_id)
-    command_ctx = _horizons_shot_context(project_id, tracker, ctx, access_role)
-    result = ShotCommandService(db).create_shot(
-        command_ctx,
-        shot_code=data.shot_code,
-        description=data.description,
-        status=data.status,
-        category=_shot_tag_value(data),
-        assignee_user_id=data.assignee_user_id,
-        assignee_user_ids=data.assignee_user_ids,
-    )
-    shot = result.shots[0]
-    _commit_horizons_shot_result(db, result, project_id)
-    return _shot_payload(shot)
-
-
 @router.put('/api/horizons/projects/{project_id}/shots/{shot_id}', summary='Update shot fields')
 def put_horizons_shot(project_id: str, shot_id: str, data: HorizonShotUpdate, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     """Change the description, status, tag or assignees of a shot.
@@ -886,8 +618,8 @@ def put_horizons_shot(project_id: str, shot_id: str, data: HorizonShotUpdate, vu
         fields_set=update_fields,
     )
     shot = result.shots[0]
-    _commit_horizons_shot_result(db, result, project_id)
-    return _shot_payload(shot)
+    _commit_horizons_shot_result(db, result, project_id, recompute_duration=False)
+    return _shot_payload(shot, db=db)
 
 
 @router.get('/api/horizons/projects/{project_id}/shots', summary='List all project shots')
@@ -899,7 +631,8 @@ def get_horizons_project_shots(project_id: str, vueio_session: str = Cookie(None
     """
     ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
     _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='viewer')
-    return {'shots': [_shot_payload(shot) for shot in list_visible_horizon_shots(db, project_id, user=ctx.user, access_role=access_role)]}
+    shots = list_visible_horizon_shots(db, project_id, user=ctx.user, access_role=access_role)
+    return {'shots': _shot_payloads(db, shots)}
 
 
 @router.get('/api/horizons/projects/{project_id}/shots/{shot_id}/versions', summary='List shot versions')
@@ -1025,11 +758,10 @@ def _open_upload_link(db: Session, item_id: str, token: str):
     _project, access_role = require_horizon_project_access(db, project_id, user, auth_mode=ctx.auth_mode, required_role='editor')
     require_horizon_shot_view_access(db, project_id, link['shot_id'], user=user, access_role=access_role)
     scope = project_upload_scope(db, project_id, user)
-    session, items = get_authorized_upload_session(db, scope, session_id=item.session_id)
+    session, item = get_authorized_upload_item(db, scope, session_id=item.session_id, item_id=item_id)
     if not credential_is_current(user, session.created_at):
         raise HTTPException(status_code=403, detail='This account changed. Start a new upload')
     revalidate_project_upload_write_access(db, project_id=project_id, user=user, access_role=access_role, session=session)
-    item = find_upload_item(items, item_id)
     return ctx, agent, scope, session, item
 
 
@@ -1148,7 +880,7 @@ def delete_horizons_shot_version(project_id: str, shot_id: str, version_id: str,
     command_ctx = _horizons_shot_context(project_id, tracker, ctx, access_role, can_delete_versions=can_delete_versions)
     result = ShotCommandService(db).delete_version(command_ctx, shot, version_id, created_by=ctx.user.get('id') or ctx.user.get('username'))
     _commit_horizons_shot_result(db, result, project_id)
-    return {'status': 'deleted', 'shot': _shot_payload(shot), 'versions': [_version_payload(version) for version in result.versions]}
+    return {'status': 'deleted', 'shot': _shot_payload(shot, db=db), 'versions': [_version_payload(version) for version in result.versions]}
 
 
 @router.put('/api/horizons/projects/{project_id}/shots/{shot_id}/versions/{version_id}', summary='Update a shot version')
@@ -1173,5 +905,10 @@ def put_horizons_shot_version(project_id: str, shot_id: str, version_id: str, da
         fields_set=set(data.model_fields_set),
     )
     version = result.versions[0]
-    _commit_horizons_shot_result(db, result, project_id)
+    _commit_horizons_shot_result(
+        db,
+        result,
+        project_id,
+        recompute_duration='media_asset_id' in data.model_fields_set,
+    )
     return _version_payload(version)

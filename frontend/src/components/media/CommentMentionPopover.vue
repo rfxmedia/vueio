@@ -175,6 +175,14 @@ const MOBILE_MAX_TRAY_HEIGHT = 390
 const VIEWPORT_SETTLE_DELAY = 80
 
 const flattenedSearchItems = computed(() => props.groups.flatMap(group => group.items || []))
+const searchItemIndexMap = computed(() => {
+  const map = new Map()
+  const items = flattenedSearchItems.value
+  for (let index = 0; index < items.length; index += 1) {
+    map.set(items[index], index)
+  }
+  return map
+})
 const searchBrowseIndex = computed(() => flattenedSearchItems.value.length)
 const browseTitle = computed(() => {
   const lastCrumb = props.browseBreadcrumbs.at?.(-1)
@@ -186,7 +194,7 @@ function optionId(index) {
 }
 
 function searchItemIndex(item) {
-  return flattenedSearchItems.value.indexOf(item)
+  return searchItemIndexMap.value.get(item) ?? -1
 }
 
 function browseItemKey(item) {
@@ -319,42 +327,84 @@ function updatePosition() {
 let positionFrame = 0
 let viewportSettleTimer = 0
 let positioningActive = false
+let listenersAttached = false
+
+function attachPositionListeners() {
+  if (listenersAttached || typeof window === 'undefined') return
+  listenersAttached = true
+  window.addEventListener('resize', schedulePosition, { passive: true })
+  window.addEventListener('scroll', schedulePosition, { capture: true, passive: true })
+  window.visualViewport?.addEventListener('resize', scheduleViewportPosition)
+  window.visualViewport?.addEventListener('scroll', scheduleViewportPosition)
+}
+
+function detachPositionListeners() {
+  if (!listenersAttached || typeof window === 'undefined') return
+  listenersAttached = false
+  window.cancelAnimationFrame(positionFrame)
+  positionFrame = 0
+  window.clearTimeout(viewportSettleTimer)
+  viewportSettleTimer = 0
+  window.removeEventListener('resize', schedulePosition)
+  window.removeEventListener('scroll', schedulePosition, true)
+  window.visualViewport?.removeEventListener('resize', scheduleViewportPosition)
+  window.visualViewport?.removeEventListener('scroll', scheduleViewportPosition)
+}
+
 function schedulePosition() {
+  if (!props.open || !positioningActive || typeof window === 'undefined') return
   nextTick(() => {
-    if (!positioningActive || typeof window === 'undefined') return
+    if (!props.open || !positioningActive || typeof window === 'undefined') return
     window.cancelAnimationFrame(positionFrame)
     positionFrame = window.requestAnimationFrame(updatePosition)
   })
 }
 
 function scheduleViewportPosition() {
+  if (!props.open || !positioningActive || typeof window === 'undefined') return
   schedulePosition()
   window.clearTimeout(viewportSettleTimer)
   viewportSettleTimer = window.setTimeout(schedulePosition, VIEWPORT_SETTLE_DELAY)
 }
 
 watch(
-  () => [props.open, props.anchor, props.mode, props.query, props.groups, props.browseRows],
-  schedulePosition,
-  { deep: true },
+  () => props.open,
+  (isOpen) => {
+    if (!positioningActive) return
+    if (isOpen) {
+      attachPositionListeners()
+      scheduleViewportPosition()
+    } else {
+      detachPositionListeners()
+    }
+  },
+)
+
+watch(
+  [
+    () => props.open,
+    () => props.anchor,
+    () => props.mode,
+    () => props.query,
+    () => props.groups?.length,
+    () => flattenedSearchItems.value.length,
+    () => props.browseRows?.length,
+  ],
+  () => {
+    if (props.open) schedulePosition()
+  },
 )
 
 onMounted(() => {
   positioningActive = true
-  window.addEventListener('resize', schedulePosition)
-  window.addEventListener('scroll', schedulePosition, true)
-  window.visualViewport?.addEventListener('resize', scheduleViewportPosition)
-  window.visualViewport?.addEventListener('scroll', scheduleViewportPosition)
-  scheduleViewportPosition()
+  if (props.open) {
+    attachPositionListeners()
+    scheduleViewportPosition()
+  }
 })
 onBeforeUnmount(() => {
   positioningActive = false
-  window.cancelAnimationFrame(positionFrame)
-  window.clearTimeout(viewportSettleTimer)
-  window.removeEventListener('resize', schedulePosition)
-  window.removeEventListener('scroll', schedulePosition, true)
-  window.visualViewport?.removeEventListener('resize', scheduleViewportPosition)
-  window.visualViewport?.removeEventListener('scroll', scheduleViewportPosition)
+  detachPositionListeners()
 })
 </script>
 

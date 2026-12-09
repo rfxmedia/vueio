@@ -2,6 +2,7 @@ import { computed, ref, watch } from 'vue'
 import api, {
   buildShareCredentialQuery,
   getApiErrorMessage,
+  isCanceledRequest,
   resolveAccessEndpoint,
 } from '../lib/api'
 import { buildCommentBatchTarget, chunkCommentTargets } from '../lib/commentTargets'
@@ -13,10 +14,61 @@ import { notify } from '../utils/toasts'
 import { BULK_UNASSIGNED_VALUE, BULK_UNCATEGORIZED_VALUE } from './useTrackerListController'
 import {
   invalidateTrackerPayloads,
+  isWorkspacePayloadFresh,
   readWorkspacePayload,
   workspaceCacheKey,
   writeWorkspacePayload,
 } from '../lib/workspacePayloadCache'
+
+const trackerDetailsPanelOpenCount = ref(0)
+
+export function registerTrackerDetailsPanel() {
+  trackerDetailsPanelOpenCount.value += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    trackerDetailsPanelOpenCount.value = Math.max(0, trackerDetailsPanelOpenCount.value - 1)
+  }
+}
+
+function trackerPayloadSignature(data) {
+  if (!data || typeof data !== 'object') return ''
+  const shots = Array.isArray(data.shots) ? data.shots : []
+  const shotParts = shots.map((shot) => {
+    const versions = Array.isArray(shot?.versions) ? shot.versions : []
+    const versionParts = versions.map((version) => [
+      version?.id || '',
+      version?.label ?? version?.version ?? '',
+      version?.file_path || version?.path || '',
+      version?.share_state || '',
+      version?.updated_at || version?.created_at || '',
+      version?.notes || '',
+      Array.isArray(version?.extras) ? version.extras.length : 0,
+    ].join('~'))
+    const assignees = Array.isArray(shot?.assignee_user_ids) ? shot.assignee_user_ids.join(',') : (shot?.assignee_user_id || '')
+    return [
+      shot?.id || '',
+      shot?.shot_id || '',
+      shot?.status || '',
+      shot?.description || '',
+      shot?.tag ?? shot?.category ?? '',
+      shot?.archived_at || '',
+      shot?.updated_at || '',
+      assignees,
+      versionParts.join(';'),
+    ].join('|')
+  })
+  return JSON.stringify([
+    data.id || '',
+    data.slug || '',
+    data.name || '',
+    data.updated_at || '',
+    data.tags || data.categories || [],
+    data.settings || null,
+    shotParts,
+  ])
+}
 
 const EMPTY_STATS = Object.freeze({
   totalDuration: 0,
@@ -60,6 +112,8 @@ export function useTrackerWorkspaceController(ctx) {
   let trackerViewsController = null
   let trackerCommentsController = null
   let trackerViewOpenPromise = null
+  let trackerStatsDirty = false
+  let trackerActivityDirty = false
 
   const trackerTotalDuration = computed(() => {
     const seconds = trackerStats.value.totalDuration || 0
@@ -77,13 +131,6 @@ export function useTrackerWorkspaceController(ctx) {
   const trackerRef = () => ctx.currentTrackerRef.value
   const list = () => ctx.getListController?.() || {}
   const currentUserScope = () => ctx.currentUser?.value?.id || 'session'
-
-  function isCanceledRequest(error, signal = null) {
-    return signal?.aborted
-      || error?.name === 'CanceledError'
-      || error?.code === 'ERR_CANCELED'
-      || error?.name === 'AbortError'
-  }
 
   function linkAbortSignal(signal, controller) {
     if (!signal) return () => {}
@@ -107,8 +154,13 @@ export function useTrackerWorkspaceController(ctx) {
     projectId = ctx.currentProject.value?.id || '',
     userScope = currentUserScope(),
   ) {
-    const refs = new Set([requestedName, data?.id, data?.slug, data?.name].filter(Boolean))
-    for (const ref of refs) writeWorkspacePayload(trackerPayloadKey(ref, projectId, userScope), data)
+    const canonicalRef = data?.id || data?.slug || data?.name || requestedName
+    if (!canonicalRef) return
+    const canonicalKey = trackerPayloadKey(canonicalRef, projectId, userScope)
+    const aliases = [...new Set([requestedName, data?.id, data?.slug, data?.name].filter(Boolean))]
+      .map(ref => trackerPayloadKey(ref, projectId, userScope))
+      .filter(key => key !== canonicalKey)
+    writeWorkspacePayload(canonicalKey, data, { aliases })
   }
 
   function invalidateCurrentTrackerPayloads(projectId = ctx.currentProject.value?.id, userScope = currentUserScope()) {
@@ -154,10 +206,42 @@ export function useTrackerWorkspaceController(ctx) {
     return Boolean(shotRef && shotActionBusyIds.value.has(String(shotRef)))
   }
 
+  function isTrackerDetailsPanelOpen() {
+    return trackerDetailsPanelOpenCount.value > 0
+  }
+
+  async function refreshTrackerDetailsIfOpen(name = trackerRef(), { stats = true, activity = true } = {}) {
+    if (!ctx.currentTracker.value || !ctx.canViewTrackerDetails.value) return
+    if (!isTrackerDetailsPanelOpen()) {
+      if (stats) trackerStatsDirty = true
+      if (activity) trackerActivityDirty = true
+      return
+    }
+    const targetRef = name || trackerRef()
+    if (!targetRef) return
+    const tasks = []
+    if (stats) {
+      trackerStatsDirty = false
+      tasks.push(loadTrackerStats(targetRef))
+    }
+    if (activity) {
+      trackerActivityDirty = false
+      tasks.push(loadTrackerActivity(targetRef))
+    }
+    await Promise.allSettled(tasks)
+  }
+
   async function refreshTrackerSummaries(target, { details = true, counts = false } = {}) {
     const tasks = []
     if (details && trackerContextIsCurrent(target)) {
-      tasks.push(loadTrackerStats(target.trackerRef), loadTrackerActivity(target.trackerRef))
+      if (isTrackerDetailsPanelOpen()) {
+        trackerStatsDirty = false
+        trackerActivityDirty = false
+        tasks.push(loadTrackerStats(target.trackerRef), loadTrackerActivity(target.trackerRef))
+      } else {
+        trackerStatsDirty = true
+        trackerActivityDirty = true
+      }
     }
     if (counts && ctx.currentProject.value?.id === target.projectId) {
       if (typeof ctx.loadProjects === 'function') tasks.push(ctx.loadProjects())
@@ -177,10 +261,32 @@ export function useTrackerWorkspaceController(ctx) {
       resetTrackerDetails()
       return
     }
-    void Promise.all([
-      loadTrackerStats(ctx.currentTrackerRef.value),
-      loadTrackerActivity(ctx.currentTrackerRef.value),
-    ])
+    trackerStatsDirty = false
+    const tasks = [loadTrackerStats(ctx.currentTrackerRef.value)]
+    if (isTrackerDetailsPanelOpen()) {
+      trackerActivityDirty = false
+      tasks.push(loadTrackerActivity(ctx.currentTrackerRef.value))
+    } else {
+      trackerActivityDirty = true
+    }
+    void Promise.all(tasks)
+  })
+
+  watch(trackerDetailsPanelOpenCount, (count, previous = 0) => {
+    if (count <= 0 || previous > 0) return
+    if (!ctx.currentTracker.value || !ctx.canViewTrackerDetails.value) return
+    const currentRef = trackerRef()
+    if (!currentRef) return
+    const tasks = []
+    if (trackerStatsDirty) {
+      trackerStatsDirty = false
+      tasks.push(loadTrackerStats(currentRef))
+    }
+    if (trackerActivityDirty || !trackerActivity.value.length) {
+      trackerActivityDirty = false
+      tasks.push(loadTrackerActivity(currentRef))
+    }
+    if (tasks.length) void Promise.allSettled(tasks)
   })
 
   function getShotAssigneeIds(shot) {
@@ -234,11 +340,14 @@ export function useTrackerWorkspaceController(ctx) {
     if (nextIds.length === previousIds.length && nextIds.every((id, index) => id === previousIds[index])) return
     applyShotAssignees(shot, nextIds)
     try {
-      await saveShot(shot, {
+      const updated = await saveShot(shot, {
         fields: ['assignee_user_ids'],
         expectedValues: { assignee_user_ids: previousIds },
       })
-      await Promise.allSettled([ctx.loadProjectTeamOptions(true), ctx.loadProjects(), ctx.refreshProjectContents()])
+      if (updated && typeof updated === 'object' && Array.isArray(updated.assignees)) {
+        shot.assignees = updated.assignees
+        shot.assignee = updated.assignee ?? updated.assignees[0] ?? null
+      }
     } catch (error) {
       if (error?.response?.status === 409) {
         notify(getApiErrorMessage(error, 'This shot changed elsewhere.'), { tone: 'error' })
@@ -254,6 +363,8 @@ export function useTrackerWorkspaceController(ctx) {
   }
 
   function resetTrackerDetails() {
+    trackerStatsDirty = false
+    trackerActivityDirty = false
     trackerStats.value = { ...EMPTY_STATS }
     trackerActivity.value = []
     trackerActivityNextBefore.value = null
@@ -369,7 +480,10 @@ export function useTrackerWorkspaceController(ctx) {
     const endpoint = `/api/projects/${projectId}/trackers/${encodeURIComponent(trackerRef())}/views`
     const query = buildShareCredentialQuery({ limit: 50, ...(before !== null ? { before } : {}) })
     try {
-      const { data } = await api.get(`${endpoint}${query}`, { signal: controller.signal })
+      const { data } = await api.get(`${endpoint}${query}`, {
+        signal: controller.signal,
+        skipConnectionRecovery: true,
+      })
       if (generation !== trackerViewsGeneration || trackerId !== ctx.currentTracker.value?.id) return
       const items = Array.isArray(data?.items) ? data.items : []
       trackerViews.value = append ? [...trackerViews.value, ...items] : items
@@ -422,7 +536,10 @@ export function useTrackerWorkspaceController(ctx) {
       })
       const query = shareId ? buildShareCredentialQuery({}, ctx.getShareCredential({ shareId })) : ''
       const { data } = await api.get(`${endpoint}${query}`, { signal: controller.signal })
-      if (ownsCommit()) trackerStats.value = data
+      if (ownsCommit()) {
+        trackerStatsDirty = false
+        trackerStats.value = data
+      }
     } catch (error) {
       if (!isCanceledRequest(error, controller.signal) && ownsCommit()) throw error
     } finally {
@@ -479,6 +596,7 @@ export function useTrackerWorkspaceController(ctx) {
       )
       const { data } = await api.get(`${endpoint}${query}`, { signal: controller.signal })
       if (!ownsCommit()) return
+      if (!append) trackerActivityDirty = false
       const items = data?.items || []
       trackerActivity.value = append ? [...trackerActivity.value, ...items] : items
       trackerActivityNextBefore.value = data?.next_before == null
@@ -666,6 +784,15 @@ export function useTrackerWorkspaceController(ctx) {
     ctx.commentCounts.value[target.key] = count
   }
 
+  function applyTrackerCommentCounts(counts = {}) {
+    for (const [key, count] of Object.entries(counts || {})) {
+      if (!key || !Number.isFinite(count)) continue
+      if (ctx.commentCounts.value[key] !== count) {
+        ctx.commentCounts.value[key] = count
+      }
+    }
+  }
+
   function normalizeOpenTrackerOptions(options = false) {
     if (options && typeof options === 'object') {
       return {
@@ -701,14 +828,22 @@ export function useTrackerWorkspaceController(ctx) {
     }
   }
 
+  function shouldLoadBriefPreviews() {
+    return ctx.showTrackerBriefPreview?.value === true
+  }
+
   function loadOpenedTrackerDetails(data, signal, { includeCommentCounts = true } = {}) {
     const canonicalRef = data.id || data.slug || data.name
-    const tasks = includeCommentCounts ? [loadTrackerCommentCounts(data, { signal })] : []
+    const tasks = includeCommentCounts && !shouldLoadBriefPreviews()
+      ? [loadTrackerCommentCounts(data, { signal })]
+      : []
     if (ctx.canViewTrackerDetails.value) {
-      tasks.push(
-        loadTrackerStats(canonicalRef, { signal }),
-        loadTrackerActivity(canonicalRef, { signal }),
-      )
+      tasks.push(loadTrackerStats(canonicalRef, { signal }))
+      if (isTrackerDetailsPanelOpen()) {
+        tasks.push(loadTrackerActivity(canonicalRef, { signal }))
+      } else {
+        trackerActivityDirty = true
+      }
     } else {
       resetTrackerDetails()
     }
@@ -736,13 +871,20 @@ export function useTrackerWorkspaceController(ctx) {
     )
     const cacheKey = trackerPayloadKey(name, projectId, userScope)
     const cached = ctx.shareMode.value || fresh ? undefined : readWorkspacePayload(cacheKey)
+    const cachedFresh = Boolean(cached && !ctx.shareMode.value && !fresh && isWorkspacePayloadFresh(cacheKey))
+    const cachedSignature = cached ? trackerPayloadSignature(cached) : ''
 
     let backgroundDetails = null
     if (cached && ownsCommit()) {
       commitOpenedTracker(cached, name, skipRouteUpdate)
       backgroundDetails = loadOpenedTrackerDetails(cached, controller.signal, {
-        includeCommentCounts: false,
+        includeCommentCounts: true,
       })
+    }
+
+    if (cachedFresh) {
+      void backgroundDetails?.finally(cleanup)
+      return cached
     }
 
     const shareId = ctx.shareMode.value ? ctx.pendingShareId.value : null
@@ -763,11 +905,16 @@ export function useTrackerWorkspaceController(ctx) {
         try {
           const data = await fetchTracker()
           if (!ownsCommit()) return
-          commitOpenedTracker(data, name, true)
-          await Promise.allSettled([
-            backgroundDetails,
-            loadTrackerCommentCounts(data, { signal: controller.signal }),
-          ])
+          const changed = trackerPayloadSignature(data) !== cachedSignature
+          if (changed) {
+            commitOpenedTracker(data, name, true)
+            await Promise.allSettled([
+              backgroundDetails,
+              shouldLoadBriefPreviews() ? Promise.resolve() : loadTrackerCommentCounts(data, { signal: controller.signal }),
+            ])
+          } else {
+            await backgroundDetails
+          }
         } catch (error) {
           if (!isCanceledRequest(error, controller.signal)) {
             console.error('Failed to refresh tracker')
@@ -801,7 +948,7 @@ export function useTrackerWorkspaceController(ctx) {
 
   async function openProjectTracker(projectId, name) {
     if (ctx.currentProject.value?.id !== projectId) {
-      await ctx.openProject(projectId, true)
+      await ctx.openProject(projectId, { skipRouteUpdate: true, skipContents: true })
     }
     await openTracker(name, false)
   }
@@ -880,11 +1027,17 @@ export function useTrackerWorkspaceController(ctx) {
         },
       })
     }
-    await Promise.allSettled([
-      loadTrackerCommentCounts(data),
-      loadTrackerStats(requestRef),
-      loadTrackerActivity(requestRef),
-    ])
+    const detailTasks = []
+    if (!shouldLoadBriefPreviews()) detailTasks.push(loadTrackerCommentCounts(data))
+    if (isTrackerDetailsPanelOpen()) {
+      trackerStatsDirty = false
+      trackerActivityDirty = false
+      detailTasks.push(loadTrackerStats(requestRef), loadTrackerActivity(requestRef))
+    } else {
+      trackerStatsDirty = true
+      trackerActivityDirty = true
+    }
+    await Promise.allSettled(detailTasks)
     return data
   }
 
@@ -1380,12 +1533,14 @@ export function useTrackerWorkspaceController(ctx) {
     resetTrackerDetails,
     loadTrackerStats,
     loadTrackerActivity,
+    refreshTrackerDetailsIfOpen,
     loadMoreTrackerActivity,
     prepareTrackerHistoryRestore,
     closeTrackerHistoryRestore,
     restoreTrackerActivity,
     loadTrackerCommentCounts,
     setTrackerCommentCount,
+    applyTrackerCommentCounts,
     invalidateCurrentTrackerPayloads,
     openTracker,
     openProjectTracker,
