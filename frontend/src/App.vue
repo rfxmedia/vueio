@@ -47,6 +47,13 @@
     </main>
 
     <!-- ════════════════════════════════════════════════════════════════════ -->
+    <!-- PRIVATE REVIEWS -->
+    <main v-if="activeModule === 'reviews' && currentUser && !shareMode" v-show="showMainContent" class="projects-view">
+      <ReviewsView
+        :key="currentUser.id" :projects="projects" :viewer-open="!!currentMedia"
+        :thumbnail="getThumbnailUrl" :open-version="trackerStore.openTrackerViewerVersion" />
+    </main>
+
     <!-- SETTINGS MODULE -->
     <!-- ════════════════════════════════════════════════════════════════════ -->
     <main v-if="activeModule === 'settings' && currentUser" v-show="showMainContent" class="projects-view">
@@ -129,6 +136,7 @@ import { createShareManagementStore, provideShareManagementStore } from './owner
 import { createActivityStore, provideActivityStore } from './ownership/activity'
 import { createUpdateStatusStore, provideUpdateStatusStore } from './ownership/updateStatus'
 
+const ReviewsView = defineAsyncComponent(() => import('./views/ReviewsView.vue'))
 const AdminView = defineAsyncComponent(() => import('./views/AdminView.vue'))
 const FileBrowserView = defineAsyncComponent(() => import('./views/FileBrowserView.vue'))
 const GlobalSearch = defineAsyncComponent(() => import('./components/shell/GlobalSearch.vue'))
@@ -155,7 +163,7 @@ const route = useRoute()
 
 // Routing selects the first module after access checks. Do not briefly mount
 // Home (and fetch its code/data) when opening a project, file, or share link.
-const activeModule = ref('') // 'home', 'files', 'projects', or 'settings'
+const activeModule = ref('') // 'home', 'files', 'projects', 'reviews', or 'settings'
 const filesModuleVisited = ref(false)
 const loading = ref(true)
 
@@ -548,6 +556,10 @@ const {
   showShotDownloads,
   canCopyFilePaths,
 } = sessionAuthStore
+
+watch(currentUser, (user, previous) => {
+  if (currentMedia.value?._reviewBase && user?.id !== previous?.id) dismissCurrentMediaForNavigation()
+})
 
 provideUpdateStatusStore(createUpdateStatusStore({ session: sessionAuthStore }))
 

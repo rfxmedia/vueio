@@ -374,6 +374,7 @@ export function useTrackerViewerController({
   }
 
   function versionMatchesCurrentMedia(version, media = currentMediaRef.value) {
+    if (media?._reviewBase) return version?._reviewBase === media._reviewBase
     return versionMatchesMedia(version, media)
   }
 
@@ -383,6 +384,7 @@ export function useTrackerViewerController({
   }
 
   function resolveTrackerViewerShot(media = currentMediaRef.value) {
+    if (media?._reviewItem) return media._reviewItem
     if (!currentTrackerRef.value || !media?._openedFromTracker) return null
     const shots = currentTrackerRef.value.shots || []
     if (media._trackerShotId) {
@@ -396,6 +398,9 @@ export function useTrackerViewerController({
     const version = versionOverride || getTrackerPlaybackVersion(shot, mode)
     const path = version?.path || version?.file_path
     if (!path) return null
+    if (version._reviewBase) {
+      return { ...version, _reviewItem: shot, _openedFromTracker: true, _trackerViewerMode: mode }
+    }
     const versions = getShotVersions(shot)
     const index = versions.findIndex(item => item?.id === version.id)
     const label = formatTrackerVersionLabel(version, index >= 0 ? index + 1 : versions.length || 1)
@@ -421,6 +426,7 @@ export function useTrackerViewerController({
   }
 
   function openTrackerViewerVersion(shot, version, { mode = 'latest', preserveSidebar = false } = {}) {
+    if (shot?._review && !version?.exists) return notify('This version is offline. You can read its notes in the original round.')
     const item = buildTrackerViewerItem(shot, mode, version)
     if (!item) return
     dismissTrackerViewerVersionSwitcher()
@@ -467,7 +473,7 @@ export function useTrackerViewerController({
   })
 
   function getComparableVersionFamily(version) {
-    if (!version || version.is_pdf || getMediaKind(version) === 'model') return 'unsupported'
+    if (!version || (version._reviewBase && !version.exists) || version.is_pdf || getMediaKind(version) === 'model') return 'unsupported'
     if (version.is_image === true) return 'image'
     const path = version.path || version.file_path || ''
     const extension = path.split('.').pop()?.toLowerCase?.() || ''
@@ -486,7 +492,7 @@ export function useTrackerViewerController({
 
   function canCompareShotVersions(shot, anchorVersion = null) {
     return Boolean(
-      trackerToolEnabledForContext(currentTrackerRef.value, 'comparison')
+      (shot?._review || trackerToolEnabledForContext(currentTrackerRef.value, 'comparison'))
       && getComparableShotVersions(shot, anchorVersion).length >= 2
     )
   }
@@ -604,8 +610,10 @@ export function useTrackerViewerController({
       ? currentTrackerViewerCurrentVersion.value
       : null
     const versions = getComparableShotVersions(targetShot, anchorVersion)
-    const primaryVersion = versions[versions.length - 2] || null
-    const secondaryVersion = versions[versions.length - 1] || null
+    const selected = targetShot?._review ? versions.findIndex(v => v.id === anchorVersion?.id) : -1
+    const newer = selected < 0 ? versions.length - 1 : Math.max(1, selected)
+    const primaryVersion = versions[newer - 1] || null
+    const secondaryVersion = versions[newer] || null
     if (!canCompareShotVersions(targetShot, anchorVersion) || !primaryVersion || !secondaryVersion) return
     if (!currentMediaRef.value?._openedFromTracker || currentShotId !== targetShotId) {
       openTrackerViewerVersion(targetShot, secondaryVersion, { mode: 'latest' })
@@ -656,6 +664,7 @@ export function useTrackerViewerController({
   }
 
   const trackerViewerShots = computed(() => {
+    if (currentMediaRef.value?._reviewItem) return currentMediaRef.value._reviewItem.sequence
     if (!currentTrackerRef.value || !currentMediaRef.value?._openedFromTracker) return []
     const mode = trackerViewerMode.value || 'latest'
     return trackerShotsForDisplay.value.filter((shot) => {
@@ -667,7 +676,7 @@ export function useTrackerViewerController({
     ? trackerViewerShots.value.findIndex(shot => shot?.shot_id === currentTrackerViewerShot.value?.shot_id)
     : -1)
   const showTrackerViewerStepper = computed(() => !versionCompareActive.value && Boolean(
-    currentTrackerRef.value && currentMediaRef.value?._openedFromTracker &&
+    (currentTrackerRef.value || currentMediaRef.value?._reviewItem) && currentMediaRef.value?._openedFromTracker &&
     trackerViewerShots.value.length > 1 && currentTrackerViewerIndex.value >= 0,
   ))
   const showTrackerViewerKeyboardGuide = computed(() => !versionCompareActive.value && Boolean(
@@ -675,7 +684,7 @@ export function useTrackerViewerController({
   ))
   const trackerViewerSequenceLabel = computed(() => currentTrackerViewerIndex.value < 0
     ? ''
-    : `${currentTrackerViewerIndex.value + 1} of ${trackerViewerShots.value.length}`)
+    : `${currentTrackerViewerIndex.value + 1} of ${trackerViewerShots.value.length}${currentMediaRef.value?._reviewItem?.hasMore ? '+' : ''}`)
   const currentTrackerViewerStatusOption = computed(() => currentTrackerViewerShot.value
     ? trackerStatusOptions.value.find(option => option.value === currentTrackerViewerShot.value.status) || null
     : null)
@@ -703,6 +712,10 @@ export function useTrackerViewerController({
   function stepTrackerMedia(direction) {
     const index = currentTrackerViewerIndex.value + direction
     if (index >= 0 && index < trackerViewerShots.value.length) {
+      if (currentMediaRef.value?._reviewItem) {
+        currentMediaRef.value._reviewItem.open(trackerViewerShots.value[index])
+        return true
+      }
       openTrackerViewerShot(trackerViewerShots.value[index], trackerViewerMode.value || 'latest')
       return true
     }

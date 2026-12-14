@@ -112,6 +112,11 @@ const routes = [
     meta: { requiresAuth: true, module: 'projects' }
   },
   {
+    path: '/reviews/:reviewId([a-f0-9]{32})?/:round([1-9][0-9]*)?',
+    name: 'reviews',
+    meta: { requiresAuth: true, module: 'reviews' }
+  },
+  {
     path: '/settings',
     name: 'settings',
     meta: { requiresAuth: true, module: 'settings' }

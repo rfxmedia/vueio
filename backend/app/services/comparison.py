@@ -117,6 +117,11 @@ def resolve_comparison(db, primary, secondary, *, user=None, access_role=None, s
     tracker = db.get(HorizonTracker, versions[0].tracker_id)
     if not tracker or not tracker_tool_enabled_for_context(tracker, 'comparison', user=user, access_role=access_role, share=share):
         raise HTTPException(403, 'Comparison is not available in this tracker.')
+    return prepare_comparison(db, primary, secondary, can_export=True)
+
+
+def prepare_comparison(db, primary, secondary, *, can_export=False) -> Comparison:
+    """Both sources and their relationship must already be authorized."""
     entries = []
     for item in (primary, secondary):
         if not item.exists or not item.full_path or not item.full_path.is_file():
@@ -147,7 +152,7 @@ def resolve_comparison(db, primary, secondary, *, user=None, access_role=None, s
         'end_frames': ends if primary_left else ends[::-1], 'primary_is_left': primary_left,
         'different_frame_rates': timing[0].rate != timing[1].rate or any(item.variable_rate for item in timing),
         'source_sizes': [item.size for item in (timing if primary_left else timing[::-1])],
-        'can_export': True,
+        'can_export': can_export,
     })
 
 

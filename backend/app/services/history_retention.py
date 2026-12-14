@@ -6,7 +6,7 @@ import time
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models import Comment, DownloadEvent, HorizonTracker, NotificationDelivery, TrackerEvent, TrackerViewEvent
+from app.models import Comment, ReviewNote, DownloadEvent, HorizonTracker, NotificationDelivery, TrackerEvent, TrackerViewEvent
 
 
 TRACKER_EVENT_RETENTION_SECONDS = 180 * 24 * 60 * 60
@@ -49,7 +49,9 @@ def _prune_orphaned_comment_attachments(db: Session, *, cutoff: float) -> None:
     if not root.exists():
         return
     active_paths: set[str] = set()
-    for (raw_attachments,) in db.query(Comment.attachments_data).filter(Comment.attachments_data.isnot(None)).all():
+    uploads = db.query(Comment.attachments_data).filter(Comment.attachments_data.isnot(None))
+    private = db.query(ReviewNote.attachments_data).filter(ReviewNote.attachments_data.isnot(None))
+    for (raw_attachments,) in uploads.union_all(private):
         try:
             attachments = json.loads(raw_attachments or '[]')
         except (TypeError, ValueError):

@@ -181,6 +181,41 @@ An agent can create and change Vue Sandboxes with the `sandbox_create`,
 invoice status, the agent sends only the text to replace. Each save adds a
 version that names the agent.
 
+### Review work from an agent
+
+Ask the agent to send a private review. Sign in with the Vue.io account
+that the agent uses. Open the link in chat or select **Reviews** in Vue.io.
+Only that account and its connected agents can open the review.
+
+- Each link opens the files from one round. **All latest** shows the newest
+  version of each file, including files left unchanged in later rounds.
+- Open a file to add timed notes, drawings or voice notes. Use the version
+  menu to compare revisions. Select the note count on a file to read its
+  notes even when the source is offline.
+- A review can stand alone. You can add or change a project label at any
+  time. The label gives no one access. Reviews do not create trackers or
+  add comments to a file or a client share.
+- Reviews move to **Archived** after 30 days without activity. Links and
+  notes stay available. Select **Restore**, add a note or submit another
+  round to return a review to **Active**.
+
+Vue.io reads the original files in place. Keep a separate source file for
+each revision. If a source is deleted or replaced, an older version can go
+offline. **Download all** uses the server's ZIP limits. You can also
+download files individually.
+
+For MCP, use `review_create` with a title and up to 10,000 entries in
+`files`. Each entry needs a relative File Browser `path` or an existing
+`media_asset_id`. A local file on the agent's machine must first be
+accessible to Vue.io. Set `project_id` only when the task clearly identifies
+a project. Send the returned round URL on a line by itself.
+
+Use `reviews_list` to find earlier reviews and `review_get` to get item IDs.
+Read notes with `review_feedback` and inspect marked frames with
+`review_frame`. Follow `next_offset` for more results. Use `review_submit`
+with the same review ID and the original `item_id` for each revised file.
+Omit `item_id` for a new file. Use `review_archive` to put a review away.
+
 ### Connect a chat app
 
 Chat apps such as Claude and ChatGPT connect without a key. They use Sign in

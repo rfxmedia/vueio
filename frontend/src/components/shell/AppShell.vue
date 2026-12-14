@@ -213,6 +213,7 @@
                   <svg class="icon"><use href="#icon-cloud"/></svg>
                 </span>
               </template>
+              <template v-else-if="activeModule === 'reviews'">Reviews</template>
               <template v-else-if="activeModule === 'settings'">Settings</template>
             </h1>
 
@@ -348,6 +349,7 @@ const {
   showMobileNavigation,
   closeMobileNav,
   toggleMobileNav,
+  goToReviews,
   goToHome,
   goToProjects,
   goToSettings,
@@ -407,6 +409,14 @@ const navItems = computed(() => {
   })
 
   items.push({
+    key: 'reviews',
+    module: 'reviews',
+    label: 'Reviews',
+    icon: '#icon-video',
+    action: 'go-to-reviews',
+  })
+
+  items.push({
     key: 'settings',
     module: 'settings',
     label: 'Settings',
@@ -418,7 +428,7 @@ const navItems = computed(() => {
 })
 
 function activateNav(action) {
-  const actions = { 'go-to-home': goToHome, 'go-to-files': goToFiles, 'go-to-projects': goToProjects, 'go-to-settings': goToSettings }
+  const actions = { 'go-to-home': goToHome, 'go-to-reviews': goToReviews, 'go-to-files': goToFiles, 'go-to-projects': goToProjects, 'go-to-settings': goToSettings }
   actions[action]?.()
   closeMobileNav()
 }

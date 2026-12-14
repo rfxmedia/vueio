@@ -11,7 +11,7 @@ from pathlib import Path
 
 from app.config import get_settings
 from app.db import SessionLocal
-from app.models import Comment
+from app.models import Comment, ReviewNote
 from app.services.comments import (
     VOICE_NOTE_MAX_DURATION_SECONDS,
     VOICE_NOTE_TRANSCRIPTION_MAX_CHARS,
@@ -24,8 +24,8 @@ settings = get_settings()
 
 MAX_PENDING_TRANSCRIPTIONS = 128
 TRANSCRIBER_IDLE_UNLOAD_SECONDS = 600
-_jobs: queue.Queue[tuple[int, str]] = queue.Queue(maxsize=MAX_PENDING_TRANSCRIPTIONS)
-_queued_jobs: set[tuple[int, str]] = set()
+_jobs: queue.Queue[tuple[int, str, bool]] = queue.Queue(maxsize=MAX_PENDING_TRANSCRIPTIONS)
+_queued_jobs: set[tuple[int, str, bool]] = set()
 _state_lock = threading.Lock()
 _recovery_needed = threading.Event()
 _worker_started = False
@@ -41,10 +41,10 @@ def _is_voice_note(attachment: dict) -> bool:
     )
 
 
-def enqueue_voice_note_transcription(comment_id: int, attachment_id: str) -> bool:
+def enqueue_voice_note_transcription(comment_id: int, attachment_id: str, *, review: bool = False) -> bool:
     if not settings.VOICE_TRANSCRIPTION_ENABLED:
         return False
-    job = (int(comment_id), str(attachment_id))
+    job = (int(comment_id), str(attachment_id), review)
     with _state_lock:
         if job in _queued_jobs:
             return False
@@ -61,32 +61,35 @@ def enqueue_voice_note_transcription(comment_id: int, attachment_id: str) -> boo
 def _recover_pending_voice_notes() -> int:
     recovered = 0
     with SessionLocal() as db:
-        comments = (
-            db.query(Comment)
-            .filter(Comment.attachments_data.isnot(None))
-            .filter(Comment.attachments_data.contains('"audio"'))
-            .filter(Comment.attachments_data.contains('"peaks"'))
-            .yield_per(100)
-        )
-        for comment in comments:
-            if recovered >= MAX_PENDING_TRANSCRIPTIONS:
-                break
-            attachments = load_attachment_list(comment)
-            for attachment in attachments:
-                status = attachment.get('transcription_status')
-                attachment_id = str(attachment.get('id') or '')
-                if (
-                    attachment_id
-                    and _is_voice_note(attachment)
-                    and not attachment.get('transcription')
-                    and status in (None, 'queued', 'processing')
-                    and enqueue_voice_note_transcription(comment.id, attachment_id)
-                ):
-                    recovered += 1
+        for model in (Comment, ReviewNote):
+            comments = (
+                db.query(model)
+                .filter(model.attachments_data.isnot(None))
+                .filter(model.attachments_data.contains('"audio"'))
+                .filter(model.attachments_data.contains('"peaks"'))
+                .yield_per(100)
+            )
+            for comment in comments:
+                if recovered >= MAX_PENDING_TRANSCRIPTIONS:
+                    break
+                attachments = load_attachment_list(comment)
+                for attachment in attachments:
+                    status = attachment.get('transcription_status')
+                    attachment_id = str(attachment.get('id') or '')
+                    if (
+                        attachment_id
+                        and _is_voice_note(attachment)
+                        and not attachment.get('transcription')
+                        and status in (None, 'queued', 'processing')
+                        and enqueue_voice_note_transcription(comment.id, attachment_id, review=model is ReviewNote)
+                    ):
+                        recovered += 1
     return recovered
 
 
-def _lock_and_reload_comment(db, comment_id: int) -> Comment | None:
+def _lock_and_reload_comment(db, comment_id: int, review: bool) -> Comment | ReviewNote | None:
+    if review:
+        return db.get(ReviewNote, comment_id, with_for_update=True)
     comment = db.query(Comment).filter(Comment.id == comment_id).first()
     if comment is None:
         return None
@@ -106,9 +109,9 @@ def _lock_and_reload_comment(db, comment_id: int) -> Comment | None:
     )
 
 
-def _load_job(comment_id: int, attachment_id: str) -> Path | None:
+def _load_job(comment_id: int, attachment_id: str, review: bool) -> Path | None:
     with SessionLocal() as db:
-        comment = _lock_and_reload_comment(db, comment_id)
+        comment = _lock_and_reload_comment(db, comment_id, review)
         if comment is None:
             return None
         attachments = load_attachment_list(comment)
@@ -128,9 +131,9 @@ def _load_job(comment_id: int, attachment_id: str) -> Path | None:
         return audio_path
 
 
-def _save_result(comment_id: int, attachment_id: str, *, transcription: str | None, status: str) -> None:
+def _save_result(comment_id: int, attachment_id: str, review: bool, *, transcription: str | None, status: str) -> None:
     with SessionLocal() as db:
-        comment = _lock_and_reload_comment(db, comment_id)
+        comment = _lock_and_reload_comment(db, comment_id, review)
         if comment is None:
             return
         attachments = load_attachment_list(comment)
@@ -207,12 +210,12 @@ def _transcribe_audio_file(audio_path: Path) -> str | None:
         wav_path.unlink(missing_ok=True)
 
 
-def _transcribe_job(comment_id: int, attachment_id: str) -> None:
-    audio_path = _load_job(comment_id, attachment_id)
+def _transcribe_job(comment_id: int, attachment_id: str, review: bool) -> None:
+    audio_path = _load_job(comment_id, attachment_id, review)
     if audio_path is None:
         return
     transcription = _transcribe_audio_file(audio_path)
-    _save_result(comment_id, attachment_id, transcription=transcription, status='complete')
+    _save_result(comment_id, attachment_id, review, transcription=transcription, status='complete')
 
 
 def _unload_transcriber() -> None:
@@ -237,23 +240,23 @@ def _worker_main() -> None:
                 logger.info('Queued %s pending voice note transcription(s)', recovered)
         try:
             if _transcriber is not None:
-                comment_id, attachment_id = _jobs.get(timeout=TRANSCRIBER_IDLE_UNLOAD_SECONDS)
+                comment_id, attachment_id, review = _jobs.get(timeout=TRANSCRIBER_IDLE_UNLOAD_SECONDS)
             else:
-                comment_id, attachment_id = _jobs.get()
+                comment_id, attachment_id, review = _jobs.get()
         except queue.Empty:
             _unload_transcriber()
             continue
         try:
-            _transcribe_job(comment_id, attachment_id)
+            _transcribe_job(comment_id, attachment_id, review)
         except Exception:
             logger.exception('Voice note transcription failed for comment %s', comment_id)
             try:
-                _save_result(comment_id, attachment_id, transcription=None, status='failed')
+                _save_result(comment_id, attachment_id, review, transcription=None, status='failed')
             except Exception:
                 logger.exception('Could not save voice note transcription failure state')
         finally:
             with _state_lock:
-                _queued_jobs.discard((comment_id, attachment_id))
+                _queued_jobs.discard((comment_id, attachment_id, review))
             _jobs.task_done()
 
 

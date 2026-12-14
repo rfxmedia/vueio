@@ -194,6 +194,9 @@ const routes = computed(() => [props.resolveMediaRoutes(props.primaryMedia), pro
 const imageUrls = computed(() => routes.value.map(route => route.fileUrl))
 const pairUrl = computed(() => {
   const otherId = props.secondaryMedia?.comparison_ref || getCanonicalMediaRefs(props.secondaryMedia).shotVersionId
+  if (props.primaryMedia?._reviewBase && props.secondaryMedia?._reviewBase) {
+    return `${props.primaryMedia._reviewBase}/comparison/${props.secondaryMedia.id}`
+  }
   const base = routes.value[0]?.comparisonBaseUrl
   return base && otherId ? `${base}/${encodeURIComponent(otherId)}` : ''
 })

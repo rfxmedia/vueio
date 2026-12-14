@@ -453,6 +453,29 @@ POSTGRES_ADOPTION_STEPS: tuple[dict[str, object], ...] = (
             },
         },
     },
+    {
+        'revision': '20261214_0032',
+        'stamp_before': '20261120_0031',
+        'columns': {},
+        'indexes': {
+            'reviews': {'ix_reviews_owner'},
+            'review_versions': {'ix_review_versions_media_asset_id'},
+            'review_notes': {
+                'ix_review_notes_author_user_id', 'ix_review_notes_parent_comment_id',
+                'ix_review_notes_root_comment_id', 'ix_review_notes_version_id',
+            },
+        },
+        'owned_tables': {
+            'reviews': {'id', 'owner', 'title', 'project_id', 'latest_round', 'updated_at', 'archived'},
+            'review_versions': {
+                'id', 'review_id', 'round_number', 'position', 'item_id', 'number', 'name', 'media_asset_id', 'created_at',
+            },
+            'review_notes': {
+                'id', 'version_id', 'user_name', 'author_user_id', 'timestamp', 'text', 'resolved', 'created_at',
+                'edited_at', 'parent_comment_id', 'root_comment_id', 'annotation_data', 'annotation_target', 'attachments_data',
+            },
+        },
+    },
 )
 
 

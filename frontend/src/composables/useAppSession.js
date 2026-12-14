@@ -252,8 +252,12 @@ export function useAppSession({
       const canOpenFiles = data.role === 'admin' || data.app_access?.file_browser === true
 
       loadProjects()
-      activeModule.value = 'home'
-      router.push({ name: 'home' })
+      if (router.currentRoute.value.name === 'reviews') {
+        activeModule.value = 'reviews'
+      } else {
+        activeModule.value = 'home'
+        router.push({ name: 'home' })
+      }
 
       if (canOpenProjects && canOpenFiles && data.role === 'admin') {
         loadFiles('')

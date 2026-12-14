@@ -177,6 +177,37 @@ update.</p>
 <code>sandbox_get</code> and <code>sandbox_save</code> tools. For a small change, such as one
 invoice status, the agent sends only the text to replace. Each save adds a
 version that names the agent.</p>
+<h3 id="review-work-from-an-agent">Review work from an agent</h3>
+<p>Ask the agent to send a private review. Sign in with the Vue.io account
+that the agent uses. Open the link in chat or select <strong>Reviews</strong> in Vue.io.
+Only that account and its connected agents can open the review.</p>
+<ul>
+<li>Each link opens the files from one round. <strong>All latest</strong> shows the newest
+version of each file, including files left unchanged in later rounds.</li>
+<li>Open a file to add timed notes, drawings or voice notes. Use the version
+menu to compare revisions. Select the note count on a file to read its
+notes even when the source is offline.</li>
+<li>A review can stand alone. You can add or change a project label at any
+time. The label gives no one access. Reviews do not create trackers or
+add comments to a file or a client share.</li>
+<li>Reviews move to <strong>Archived</strong> after 30 days without activity. Links and
+notes stay available. Select <strong>Restore</strong>, add a note or submit another
+round to return a review to <strong>Active</strong>.</li>
+</ul>
+<p>Vue.io reads the original files in place. Keep a separate source file for
+each revision. If a source is deleted or replaced, an older version can go
+offline. <strong>Download all</strong> uses the server's ZIP limits. You can also
+download files individually.</p>
+<p>For MCP, use <code>review_create</code> with a title and up to 10,000 entries in
+<code>files</code>. Each entry needs a relative File Browser <code>path</code> or an existing
+<code>media_asset_id</code>. A local file on the agent's machine must first be
+accessible to Vue.io. Set <code>project_id</code> only when the task clearly identifies
+a project. Send the returned round URL on a line by itself.</p>
+<p>Use <code>reviews_list</code> to find earlier reviews and <code>review_get</code> to get item IDs.
+Read notes with <code>review_feedback</code> and inspect marked frames with
+<code>review_frame</code>. Follow <code>next_offset</code> for more results. Use <code>review_submit</code>
+with the same review ID and the original <code>item_id</code> for each revised file.
+Omit <code>item_id</code> for a new file. Use <code>review_archive</code> to put a review away.</p>
 <h3 id="connect-a-chat-app">Connect a chat app</h3>
 <p>Chat apps such as Claude and ChatGPT connect without a key. They use Sign in
 with Vue.io.</p>

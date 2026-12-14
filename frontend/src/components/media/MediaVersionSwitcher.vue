@@ -235,7 +235,7 @@ const versionSwitcherTitle = computed(() => (
 ))
 
 watch(() => props.open, (isOpen) => {
-  if (!isOpen || typeof props.fetchBatchMediaInfo !== 'function') return
+  if (!isOpen || props.shot?._review || typeof props.fetchBatchMediaInfo !== 'function') return
   const paths = (props.versions || [])
     .map(version => version?.path || version?.file_path)
     .filter(Boolean)

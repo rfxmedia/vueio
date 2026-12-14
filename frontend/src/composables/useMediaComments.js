@@ -13,7 +13,7 @@ const EMPTY_BRIEF_PREVIEW = 'No Instructions Yet'
 const LEGACY_EMPTY_COMMENT_PREVIEW = 'No comments yet.'
 const PENDING_TRANSCRIPTION_STATUSES = new Set(['queued', 'processing'])
 const INLINE_MENTION_LIMIT = 20
-const SAFE_ANNOTATION_URL_PATTERN = /^\/api\/comments\/\d+\/annotation\.png(?:\?.*)?$/
+const SAFE_ANNOTATION_URL_PATTERN = /^\/api\/(?:comments|reviews\/[a-f0-9]{32}\/versions\/[a-f0-9]{32}\/notes)\/\d+\/annotation\.png(?:\?.*)?$/
 const VOICE_TRANSCRIPT_DELAYS_MS = [2000, 4000, 8000, 15000]
 const VOICE_TRANSCRIPT_MAX_ATTEMPTS = 20
 
@@ -36,6 +36,11 @@ function getShareCredential(ctx) {
     return { shareToken }
   }
   return {}
+}
+
+function noteEndpoint(ctx) {
+  const base = getOptionalRefValue(ctx.currentVideo)?._reviewBase
+  return base ? base + '/notes' : '/api/comments'
 }
 
 function getCommentProjectId(ctx) {
@@ -326,7 +331,7 @@ export function useMediaComments(ctx) {
     const extra = ctx.shareMode?.value && ctx.pendingShareId?.value
       ? { share_id: ctx.pendingShareId.value }
       : {}
-    return `/api/comments/${comment.id}/attachments/${attachment.id}${buildShareCredentialQuery(extra, getShareCredential(ctx))}`
+    return `${noteEndpoint(ctx)}/${comment.id}/attachments/${attachment.id}${buildShareCredentialQuery(extra, getShareCredential(ctx))}`
   }
 
   function handleCommentAttachmentChange(event) {
@@ -536,13 +541,16 @@ export function useMediaComments(ctx) {
     commentAbortController?.abort()
     const controller = new AbortController()
     commentAbortController = controller
+    const endpoint = noteEndpoint(ctx)
     const query = buildShareCredentialQuery(buildCommentParams(ctx, { path, include_annotations: false }), getShareCredential(ctx))
     try {
-      const { data } = await api.get(`/api/comments${query}`, {
+      const { data } = await api.get(endpoint + (ctx.currentVideo.value?._reviewBase ? '' : query), {
         signal: controller.signal,
         ...(silentPoll ? { skipConnectionRecovery: true } : {}),
       })
-      if (requestId !== commentRequestId || path !== getCommentPath(ctx)) return
+      if (requestId !== commentRequestId || path !== getCommentPath(ctx) || endpoint !== noteEndpoint(ctx)) return
+      const media = ctx.currentVideo.value
+      media?._reviewItem?.updateNotes(media.id, data)
       comments.value = nestCommentThreads(data, ctx)
       scheduleVoiceTranscriptRefresh()
     } catch (error) {
@@ -612,6 +620,7 @@ export function useMediaComments(ctx) {
   }
 
   async function notifyTrackerActivityChanged() {
+    if (ctx.currentVideo.value?._reviewBase) return ctx.currentVideo.value._reviewItem?.onActivity()
     const target = getCurrentMediaPreviewTarget()
     await refreshCurrentMediaPreview(target)
     if (typeof ctx.onTrackerActivityChanged !== 'function') return
@@ -630,7 +639,7 @@ export function useMediaComments(ctx) {
       ctx.shareMode?.value && ctx.pendingShareId?.value ? { share_id: ctx.pendingShareId.value } : {},
       getShareCredential(ctx),
     )
-    await api.post(`/api/comments/${id}/resolve${query}`, null)
+    await api.post(`${noteEndpoint(ctx)}/${id}/resolve${query}`, null)
     await loadComments()
     await notifyTrackerActivityChanged()
   }
@@ -638,7 +647,7 @@ export function useMediaComments(ctx) {
   async function deleteComment(id) {
     if (!confirm('Delete this comment?')) return
     try {
-      await api.delete(`/api/comments/${id}`)
+      await api.delete(`${noteEndpoint(ctx)}/${id}`)
       await loadComments()
       await notifyTrackerActivityChanged()
     } catch (e) {
@@ -648,7 +657,7 @@ export function useMediaComments(ctx) {
 
   async function updateComment(id, text) {
     try {
-      await api.put(`/api/comments/${id}`, { text })
+      await api.put(`${noteEndpoint(ctx)}/${id}`, { text })
     } catch (e) {
       ctx.handleError?.('Failed to edit comment', e)
       return false
@@ -706,7 +715,8 @@ export function useMediaComments(ctx) {
     if (commentPosting.value) return
     commentPosting.value = true
     try {
-      if (hasAttachments) {
+      const privateReview = ctx.currentVideo.value?._reviewBase
+      if (hasAttachments || privateReview) {
         const voiceNote = voiceRecorder.pendingVoiceNote.value
         if (!hasText && !hasAnnotation && !pendingCommentAttachments.value.length && !voiceNote) return
         const commentTimestamp = modelView && !hasAnnotation ? (modelView.time || 0) : resolveCommentTimestamp(ctx, { hasAnnotation })
@@ -766,7 +776,7 @@ export function useMediaComments(ctx) {
           formData.append('linked_attachments', JSON.stringify(references))
         }
 
-        await api.post(`/api/comments/with-attachments${query}`, formData, { timeout: 120000 })
+        await api.post(privateReview ? noteEndpoint(ctx) : `/api/comments/with-attachments${query}`, formData, { timeout: 120000 })
       } else {
         const commentTimestamp = modelView && !hasAnnotation ? (modelView.time || 0) : resolveCommentTimestamp(ctx, { hasAnnotation })
         await api.post(`/api/comments${query}`, {

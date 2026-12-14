@@ -302,6 +302,9 @@ export function useViewerMediaCore(ctx) {
   function getThumbnailUrl(mediaInput, options = {}) {
     const media = normalizeMediaInput(mediaInput)
     if (!media?.path) return ''
+    if (media._reviewBase && media._projectId) {
+      return `/api/horizons/projects/${media._projectId}/media-assets/${media.media_asset_id}/thumbnail`
+    }
     if (ctx.shareMode.value && ctx.pendingShareId.value) {
       const shareToken = getScopedShareAccessToken()
       const sharedObjectUrl = getSharedObjectRoute(ctx.pendingShareId.value, {

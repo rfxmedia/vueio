@@ -17,13 +17,7 @@ class WorkspaceLut(Base):
     cube_text = deferred(Column(Text, nullable=False))
 
 
-class Comment(Base):
-    __tablename__ = 'comments'
-    id = Column(Integer, primary_key=True, index=True)
-    file_path = Column(String, index=True)
-    project_id = Column(String, index=True, nullable=True)
-    horizons_media_asset_id = Column(String, index=True, nullable=True)
-    horizons_shot_version_id = Column(String, index=True, nullable=True)
+class NoteFields:
     user_name = Column(String)
     # The signed-in author; share-link visitors have none.
     author_user_id = Column(String, index=True, nullable=True)
@@ -37,6 +31,51 @@ class Comment(Base):
     annotation_data = Column(Text, nullable=True)
     annotation_target = Column(Text, nullable=True)
     attachments_data = Column(Text, nullable=True)
+
+
+class Comment(NoteFields, Base):
+    __tablename__ = 'comments'
+    id = Column(Integer, primary_key=True, index=True)
+    file_path = Column(String, index=True)
+    project_id = Column(String, index=True, nullable=True)
+    horizons_media_asset_id = Column(String, index=True, nullable=True)
+    horizons_shot_version_id = Column(String, index=True, nullable=True)
+
+
+class Review(Base):
+    __tablename__ = 'reviews'
+    id = Column(String, primary_key=True)
+    owner = Column(String, nullable=False, index=True)
+    title = Column(String, nullable=False)
+    project_id = Column(String)
+    latest_round = Column(Integer, nullable=False)
+    updated_at = Column(Float, nullable=False)
+    archived = Column(Boolean, nullable=False, default=False)
+
+
+class ReviewVersion(Base):
+    """A round is the ordered set of versions submitted together."""
+    __tablename__ = 'review_versions'
+    __table_args__ = (
+        UniqueConstraint('review_id', 'round_number', 'position', name='uq_review_round_position'),
+        UniqueConstraint('review_id', 'item_id', 'number', name='uq_review_item_version'),
+    )
+    id = Column(String, primary_key=True)
+    review_id = Column(String, nullable=False)
+    round_number = Column(Integer, nullable=False)
+    position = Column(Integer, nullable=False)
+    item_id = Column(String, nullable=False)
+    number = Column(Integer, nullable=False)
+    name = Column(String, nullable=False)
+    media_asset_id = Column(String, nullable=False, index=True)
+    created_at = Column(Float, nullable=False)
+
+
+class ReviewNote(NoteFields, Base):
+    # Separate storage keeps private discussions out of all file and share queries.
+    __tablename__ = 'review_notes'
+    id = Column(Integer, primary_key=True)
+    version_id = Column(String, nullable=False, index=True)
 
 
 class ShareLink(Base):

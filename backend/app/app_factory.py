@@ -81,6 +81,7 @@ def create_app() -> FastAPI:
     from app.routes.project_media import router as project_media_router
     from app.routes.project_storage import router as project_storage_router
     from app.routes.projects import router as projects_router
+    from app.routes.reviews import router as reviews_router
     from app.routes.sandboxes import router as sandboxes_router
     from app.routes.share_media import router as share_media_router
     from app.routes.share_preview import router as share_preview_router
@@ -195,6 +196,7 @@ def create_app() -> FastAPI:
     app.include_router(notifications_router)
     app.include_router(oauth_router)
     app.include_router(projects_router)
+    app.include_router(reviews_router)
     app.include_router(sandboxes_router)
     app.include_router(project_media_router)
     app.include_router(project_storage_router)

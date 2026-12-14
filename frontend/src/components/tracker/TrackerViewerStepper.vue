@@ -41,14 +41,14 @@
         </header>
 
         <section class="tracker-shortcuts-section" aria-labelledby="tracker-shortcuts-shots">
-          <h3 id="tracker-shortcuts-shots">Shots</h3>
+          <h3 id="tracker-shortcuts-shots">{{ isReview ? 'Files' : 'Shots' }}</h3>
           <dl class="tracker-shortcuts-list">
             <div class="tracker-shortcuts-row">
-              <dt>Previous shot</dt>
+              <dt>Previous {{ entry }}</dt>
               <dd><kbd>[</kbd><span>or</span><kbd class="is-wide">Numpad 4</kbd></dd>
             </div>
             <div class="tracker-shortcuts-row">
-              <dt>Next shot</dt>
+              <dt>Next {{ entry }}</dt>
               <dd><kbd>]</kbd><span>or</span><kbd class="is-wide">Numpad 6</kbd></dd>
             </div>
           </dl>
@@ -121,14 +121,14 @@
       v-if="showTrackerViewerStepper"
       class="v-view-toggle v-media-sequence-nav"
       role="group"
-      aria-label="Vue Tracker media navigation"
+      :aria-label="isReview ? 'Review navigation' : 'Vue Tracker media navigation'"
     >
       <button
         type="button"
         class="v-view-toggle-btn v-media-sequence-btn is-prev"
         :disabled="!canStepToPreviousTrackerMedia"
-        aria-label="Previous shot"
-        title="Previous shot · [ or Numpad 4"
+        :aria-label="'Previous ' + entry"
+        :title="`Previous ${entry} · [ or Numpad 4`"
         @click="stepTrackerMedia(-1)"
       >
         <svg class="icon" aria-hidden="true"><use href="#icon-chevron-right" /></svg>
@@ -138,8 +138,8 @@
         type="button"
         class="v-view-toggle-btn v-media-sequence-btn is-next"
         :disabled="!canStepToNextTrackerMedia"
-        aria-label="Next shot"
-        title="Next shot · ] or Numpad 6"
+        :aria-label="'Next ' + entry"
+        :title="`Next ${entry} · ] or Numpad 6`"
         @click="stepTrackerMedia(1)"
       >
         <svg class="icon" aria-hidden="true"><use href="#icon-chevron-right" /></svg>
@@ -149,7 +149,7 @@
 </template>
 
 <script setup>
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { VMenu } from '../primitives'
 import { useTrackerStore } from '../../ownership/tracker'
 import { useViewerStore } from '../../ownership/viewer'
@@ -166,6 +166,8 @@ const {
 
 const viewer = useViewerStore()
 const { isMobile } = viewer.presentation
+const isReview = computed(() => Boolean(viewer.media.state.currentMedia.value?._reviewBase))
+const entry = computed(() => isReview.value ? 'file' : 'shot')
 const { isViewingImage, isViewingVideo } = viewer.media.core
 const shortcutGuideOpen = ref(false)
 

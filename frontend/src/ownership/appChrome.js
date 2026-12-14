@@ -64,6 +64,11 @@ export function createAppChromeStore({
     if (route.path !== '/projects') router.push('/projects')
   }
 
+  function goToReviews() {
+    dismissCurrentMedia?.()
+    router.push('/reviews')
+  }
+
   function goToHome() {
     dismissCurrentMedia?.()
     if (route.path !== '/') router.push('/')
@@ -102,6 +107,7 @@ export function createAppChromeStore({
     openMobileNav,
     toggleMobileNav,
     handleGlobalKeydown,
+    goToReviews,
     goToHome,
     goToProjects,
     goToSettings,

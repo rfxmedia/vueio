@@ -54,6 +54,7 @@ export function useBrowserDownloads({
     return error?.message || 'Unknown error'
   }
   function buildDownloadUrl(item, projectId = null) {
+    if (item?._reviewBase) return item._reviewBase + '/download'
     const media = normalizeMediaEntity(item)
     const resolvedProjectId = projectId || media?._projectId || (isProjectScopedPath(media?.path || '') ? currentProject.value?.id : null)
     return buildBrowserDownloadUrl({

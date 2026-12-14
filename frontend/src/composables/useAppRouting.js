@@ -295,8 +295,9 @@ export function useAppRouting({
       return
     }
 
-    if (routeName === 'settings') {
-      activeModule.value = 'settings'
+    if (routeName === 'settings' || routeName === 'reviews') {
+      activeModule.value = routeName
+      if (routeName === 'reviews' && session.canAccessProjectManager.value) void loadProjects({ signal })
       currentProject.value = null
       currentTracker.value = null
       if (currentPage) currentPage.value = null

@@ -208,6 +208,7 @@ export function useViewerFrameActions({
 
   function getCurrentFrameThumbnailTarget() {
     const media = readSource(currentMedia)
+    if (media?._reviewBase) return null
     const projectId = media?._projectId || readSource(currentProject)?.id
     if (readSource(shareMode) || !projectId || !readSource(isViewingVideo)) return null
 
