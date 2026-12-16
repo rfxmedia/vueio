@@ -137,18 +137,6 @@ class ShotCommandBase:
             raise HTTPException(status_code=403, detail='Members with review access can only use files inside their workspace')
         return asset
 
-    def _media_asset_id(self, ctx: ShotCommandContext, media_asset_id: str | None) -> str | None:
-        asset = self._media_asset(ctx, media_asset_id)
-        return asset.id if asset is not None else None
-
-    def _maybe_shot(self, ctx: ShotCommandContext, shot_ref: str | None) -> HorizonShot | None:
-        try:
-            return self._shot(ctx, shot_ref or '')
-        except HTTPException as exc:
-            if exc.status_code == 404:
-                return None
-            raise
-
     def _tracker(self, ctx: ShotCommandContext) -> HorizonTracker:
         return get_horizon_tracker_by_ref(self.db, ctx.project_id, ctx.tracker_id)
 

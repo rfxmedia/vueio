@@ -540,7 +540,8 @@ def _select_postgres_adoption_revision(inspector) -> str:
         for table_name, required_indexes in step_indexes.items():
             if table_name in tables and not set(required_indexes).issubset(_postgres_index_names(inspector, table_name)):
                 return str(step['stamp_before'])
-    return 'head'
+    # Table inspection cannot prove that later data-only migrations ran.
+    return str(POSTGRES_ADOPTION_STEPS[-1]['revision'])
 
 
 def _adopt_existing_postgres_schema_for_alembic(conn) -> None:

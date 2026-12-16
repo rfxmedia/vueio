@@ -43,11 +43,7 @@ def list_horizon_shot_registry_entries(
     entries = []
     for tracker, shots in shots_by_tracker:
         for shot in shots:
-            latest_version_number = None
-            if shot.latest_version_label:
-                label = str(shot.latest_version_label).strip().lower()
-                if label.startswith('v') and label[1:].isdigit():
-                    latest_version_number = int(label[1:])
+            label = shot.latest_version_label or ''
             entries.append({
                 'id': f'horizons:{tracker.id}:{shot.id}',
                 'project_id': project_id,
@@ -58,7 +54,7 @@ def list_horizon_shot_registry_entries(
                 'description': shot.description,
                 'category': shot.category,
                 'tag': shot.category,
-                'latest_version_number': latest_version_number,
+                'latest_version_number': int(label) if label.isdecimal() else None,
                 'latest_file_path': file_path_by_asset_id.get(shot.latest_media_asset_id) if shot.latest_media_asset_id else None,
                 'latest_media_asset_id': shot.latest_media_asset_id,
                 'source': 'horizons_db',

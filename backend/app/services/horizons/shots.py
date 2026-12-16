@@ -4,6 +4,7 @@ import time
 import uuid
 
 from fastapi import HTTPException
+from sqlalchemy import Integer, func
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -256,50 +257,46 @@ def list_horizon_shot_versions(db: Session, project_id: str, shot_id: str) -> li
         db.query(HorizonShotVersion)
         .filter(HorizonShotVersion.project_id == project_id)
         .filter(HorizonShotVersion.shot_id == shot.id)
-        .order_by(HorizonShotVersion.created_at.asc())
+        .order_by(HorizonShotVersion.label.cast(Integer))
         .all()
     )
 
 
-def _create_horizon_shot_version_no_commit(db: Session, *, project_id: str, shot_id: str, label: str, media_asset_id: str | None = None, notes: str | None = None, created_by: str | None = None) -> HorizonShotVersion:
+def _create_horizon_shot_version_no_commit(db: Session, *, project_id: str, shot_id: str, asset: MediaAsset, notes: str | None = None, created_by: str | None = None) -> HorizonShotVersion:
     require_horizon_project_writable(db, project_id)
-    shot = get_horizon_shot_by_ref(db, project_id, shot_id)
-    shot = db.query(HorizonShot).filter(HorizonShot.id == shot.id).with_for_update().one()
+    if asset.project_id != project_id or not asset.id:
+        raise HTTPException(status_code=400, detail='Media asset not found for project')
+    # Keep any shot edits from this request, then refresh the latest media
+    # in case another submission committed while we waited for the lock.
+    db.flush()
+    shot = (
+        db.query(HorizonShot)
+        .filter_by(project_id=project_id, id=shot_id)
+        .populate_existing().with_for_update().first()
+    )
+    if shot is None:
+        raise HTTPException(status_code=404, detail='Shot not found')
     tracker = get_horizon_tracker(db, project_id, shot.tracker_id)
     project = get_horizon_project(db, project_id)
-    normalized_label = (label or '').strip()
-    if not normalized_label:
-        raise HTTPException(status_code=400, detail='Version label is required')
-    if (
-        db.query(HorizonShotVersion)
+    # Allocate only after locking the shot. Uploads take their number on completion.
+    last_number = (
+        db.query(func.max(HorizonShotVersion.label.cast(Integer)))
         .filter(HorizonShotVersion.shot_id == shot.id)
-        .filter(HorizonShotVersion.label == normalized_label)
-        .first()
-    ):
-        raise HTTPException(status_code=400, detail='Version label already exists on shot')
-
-    asset = None
-    if media_asset_id:
-        asset = (
-            db.query(MediaAsset)
-            .filter(MediaAsset.id == media_asset_id)
-            .filter(MediaAsset.project_id == project_id)
-            .first()
-        )
-        if not asset:
-            raise HTTPException(status_code=400, detail='Media asset not found for project')
+        .scalar()
+    )
+    next_label = str((last_number or 0) + 1)
 
     now = time.time()
     share_state, published_at = initial_version_publication(tracker, now=now)
-    if share_state == 'published' and not version_media_is_publishable(db, project_id, asset.id if asset else None):
+    if share_state == 'published' and not version_media_is_publishable(db, project_id, asset.id):
         share_state, published_at = 'internal', None
     version = HorizonShotVersion(
         id=str(uuid.uuid4()),
         project_id=project_id,
         tracker_id=shot.tracker_id,
         shot_id=shot.id,
-        label=normalized_label,
-        media_asset_id=asset.id if asset else None,
+        label=next_label,
+        media_asset_id=asset.id,
         notes=notes,
         share_state=share_state,
         published_at=published_at,
@@ -308,8 +305,8 @@ def _create_horizon_shot_version_no_commit(db: Session, *, project_id: str, shot
         updated_at=now,
     )
     db.add(version)
-    shot.latest_version_label = normalized_label
-    shot.latest_media_asset_id = asset.id if asset else None
+    shot.latest_version_label = next_label
+    shot.latest_media_asset_id = asset.id
     shot.updated_at = now
     tracker.updated_at = now
     project.updated_at = now
@@ -319,65 +316,4 @@ def _create_horizon_shot_version_no_commit(db: Session, *, project_id: str, shot
     db.flush()
     if version_is_published(version):
         set_version_share_state(db, version, 'published', now=now)
-    return version
-
-
-def _update_horizon_shot_version_no_commit(
-    db: Session,
-    project_id: str,
-    shot_ref: str,
-    version_id: str,
-    *,
-    media_asset_id: str | None = None,
-    notes: str | None = None,
-    fields_set: set[str] | None = None,
-) -> HorizonShotVersion:
-    shot = get_horizon_shot_by_ref(db, project_id, shot_ref)
-    tracker = get_horizon_tracker(db, project_id, shot.tracker_id)
-    project = get_horizon_project(db, project_id)
-    version = (
-        db.query(HorizonShotVersion)
-        .filter(HorizonShotVersion.id == version_id)
-        .filter(HorizonShotVersion.project_id == project_id)
-        .filter(HorizonShotVersion.shot_id == shot.id)
-        .first()
-    )
-    if not version:
-        raise HTTPException(status_code=404, detail='Horizons version not found')
-
-    fields = set(fields_set or set())
-    asset = None
-    if 'media_asset_id' in fields:
-        if version_is_published(version) and media_asset_id != version.media_asset_id:
-            raise HTTPException(
-                status_code=409,
-                detail='Published version media cannot be replaced; add a new version instead',
-            )
-        if media_asset_id:
-            asset = (
-                db.query(MediaAsset)
-                .filter(MediaAsset.id == media_asset_id)
-                .filter(MediaAsset.project_id == project_id)
-                .first()
-            )
-            if not asset:
-                raise HTTPException(status_code=400, detail='Media asset not found for project')
-            version.media_asset_id = asset.id
-        else:
-            version.media_asset_id = None
-    if 'notes' in fields:
-        version.notes = notes
-
-    now = time.time()
-    version.updated_at = now
-    if shot.latest_version_label == version.label:
-        shot.latest_media_asset_id = version.media_asset_id
-        shot.updated_at = now
-        db.add(shot)
-    tracker.updated_at = now
-    project.updated_at = now
-    db.add(version)
-    db.add(tracker)
-    db.add(project)
-    db.flush()
     return version

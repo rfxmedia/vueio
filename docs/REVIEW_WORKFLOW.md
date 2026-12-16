@@ -48,10 +48,13 @@ An imported shot can appear before its preview is ready.
 3. Select **Add version**.
 4. Confirm the **Current shot** shown in the picker.
 5. Select the revision file.
-6. Add version notes if needed.
+6. Use **Changelog** to describe what changed.
 7. Select **Add Version**.
 
-The file becomes another version of that shot. Select an earlier version to review it again.
+Vue.io adds each revision at the end of the shot's version list.
+If V3 is the latest version, adding the file from V1 again creates V4.
+V1 through V3 keep their media, comments and changelogs.
+Select an earlier version to review it or edit its changelog.
 For several shots, use **Import → Bulk Update**.
 Select a file for the current shot, then select **Add & Next**.
 Check the target shot at each step; this is not automatic filename matching.

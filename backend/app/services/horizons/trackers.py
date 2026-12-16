@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_
+from sqlalchemy import Integer, and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -256,7 +256,7 @@ def _serialize_horizon_versions_by_shot(
     versions = db.query(HorizonShotVersion).filter(
         HorizonShotVersion.project_id == project_id,
         HorizonShotVersion.shot_id.in_(shot_ids),
-    ).order_by(HorizonShotVersion.created_at.asc()).all()
+    ).order_by(HorizonShotVersion.label.cast(Integer)).all()
     for version in versions:
         shot_versions = versions_by_shot[version.shot_id]
         if not version_limit or version_limit <= 0 or len(shot_versions) < version_limit:
@@ -730,7 +730,7 @@ def duplicate_horizon_tracker(db: Session, project_id: str, tracker_ref: str) ->
         for version in (
             db.query(HorizonShotVersion)
             .filter(HorizonShotVersion.shot_id.in_(source_shot_ids))
-            .order_by(HorizonShotVersion.created_at.asc())
+            .order_by(HorizonShotVersion.label.cast(Integer))
             .all()
         ):
             versions_by_shot.setdefault(version.shot_id, []).append(version)

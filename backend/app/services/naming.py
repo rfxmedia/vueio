@@ -27,6 +27,30 @@ def readable_file_name_part(value: str | None, fallback: str, *, max_length: int
     return normalized or fallback
 
 
+def legacy_version_notes(label: str | None, notes: str | None) -> str | None:
+    """Keep descriptive labels, including those on uploads still in progress during an upgrade."""
+    text = (label or '').strip()
+    if not text or re.fullmatch(r'[vV]?[0-9]+', text) or text in (notes or '').splitlines():
+        return notes
+    return f'{notes}\n\n{text}' if notes else text
+
+
+def number_legacy_versions(versions: list[dict], latest_label: str | None) -> list[dict]:
+    """Number one shot in creation order, keeping its selected latest version last."""
+    # Already numbered shots may have been reordered before the upgrade.
+    if latest_label in (None, str(len(versions))) and {v['label'] for v in versions} == {
+        str(n) for n in range(1, len(versions) + 1)
+    }:
+        return []
+    changed = []
+    for number, item in enumerate(sorted(versions, key=lambda v: v['label'] == latest_label), 1):
+        if item['label'] != str(number):
+            item['notes'] = legacy_version_notes(item['label'], item.get('notes'))
+            item['label'] = str(number)
+            changed.append(item)
+    return changed
+
+
 def version_tag(label: str | None) -> str:
     """The version as the tracker shows it: 8 becomes V8, v008 becomes V008."""
     raw = str(label or '').strip()

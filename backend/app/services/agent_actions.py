@@ -361,7 +361,12 @@ def build_request(action: Action, arguments: dict, *, idempotency_key: str | Non
     unknown = sorted(set(arguments) - set(action.targets))
     if unknown:
         raise ActionInputError(f'{action.name} has no input named {", ".join(unknown)}. Call describe_action to see its inputs.')
-    missing = [name for name in action.input_schema.get('required', ()) if arguments.get(name) is None]
+    # A required JSON field can explicitly allow null, e.g. to clear a
+    # changelog. Let the route's input model validate the supplied value.
+    missing = [
+        name for name in action.input_schema.get('required', ())
+        if name not in arguments or (arguments[name] is None and action.targets[name][0] != 'body')
+    ]
     if missing:
         raise ActionInputError(f'{action.name} needs {", ".join(missing)}.')
 

@@ -274,6 +274,7 @@ def create_app() -> FastAPI:
             raise start_error
 
         async def body_iter():
+            drained = False
             try:
                 while True:
                     kind, payload = await queue.get()
@@ -282,9 +283,12 @@ def create_app() -> FastAPI:
                     elif kind == 'error':
                         raise payload  # type: ignore[misc]
                     else:
+                        drained = True
                         break
             finally:
-                if not task.done():
+                # After the last chunk FastAPI still has to close the session
+                # and release tracker locks, even when a write changed nothing.
+                if not drained and not task.done():
                     task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task

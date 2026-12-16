@@ -91,21 +91,21 @@ def _ensure_artist_workspace_rel_path(db: Session, project_id: str, user: dict |
     )
 
 
-class ShotCreate(BaseModel):
+class ShotCreate(BaseModel, extra='forbid'):
     shot_id: str = Field(description='The code of the new shot. It must be unique in the tracker.')
     description: Optional[str] = ''
     status: str = Field('not_started', description=f"One of: {', '.join(SHOT_STATUS_ORDER)}.")
     category: Optional[str] = Field(None, description='Old name for tag. Ignored when tag is given.')
     tag: Optional[str] = None
     file_path: Optional[str] = Field(None, description='A media file path, relative to the project folder. The file becomes the first version.')
-    version: int = Field(1, description='The label number of the first version. Used only with file_path.')
+    version_notes: str | None = Field(None, description='Changelog for the first version when file_path is given.')
 
 
-class BulkShotImport(BaseModel):
+class BulkShotImport(BaseModel, extra='forbid'):
     files: List[str] = Field(description='Media file paths, relative to the project folder. Each file becomes one new shot.')
 
 
-class BulkVersionUpdateRequest(BaseModel):
+class BulkVersionUpdateRequest(BaseModel, extra='forbid'):
     folder_path: str = Field(description='A folder path, relative to the project folder.')
 
 
@@ -171,15 +171,13 @@ def _parse_tracker_download_form_shot_ids(raw: str | None) -> list[str] | None:
     return [part.strip() for part in re.split(r'[\n,]+', value) if part.strip()]
 
 
-class ShotUpdate(BaseModel):
+class ShotUpdate(BaseModel, extra='forbid'):
     # Send only the fields to change; a field that is left out keeps its value.
     new_shot_id: Optional[str] = Field(None, description='A new shot code.')
     description: Optional[str] = None
     status: Optional[str] = Field(None, description=f"One of: {', '.join(SHOT_STATUS_ORDER)}.")
-    file_path: Optional[str] = None
-    version: Optional[int] = None
-    version_notes: Optional[str] = None
-    versions: Optional[List[dict]] = Field(None, description="The shot's full version list, replacing the current one. Read the shot first.")
+    file_path: str | None = Field(None, description='Append this project file as the next version of the shot.')
+    version_notes: str | None = Field(None, description='Changelog for the version added with file_path.')
     shot_order: Optional[List[str]] = Field(None, description='Every shot id of the tracker in the new order. Reorders the tracker; other fields are ignored.')
     category: Optional[str] = None
     tag: Optional[str] = Field(None, description='The shot tag. An empty string removes it.')
@@ -344,7 +342,6 @@ def _shot_command_context(
     user: dict | None,
     auth_mode: str | None,
     can_delete: bool = False,
-    can_delete_versions: bool = False,
     allowed_media_prefix: str | None = None,
 ) -> ShotCommandContext:
     actor = _request_tracker_actor(user, auth_mode)
@@ -357,7 +354,7 @@ def _shot_command_context(
         can_create_shot=True,
         can_update_shot=True,
         can_delete_shot=can_delete,
-        can_delete_versions=can_delete_versions,
+        can_delete_versions=False,
         can_archive_shot=True,
         restricted_artist=_is_project_artist(user),
         allowed_media_prefix=allowed_media_prefix,
@@ -387,10 +384,6 @@ def _apply_shot_command_result(
     version_asset_ids = [version.media_asset_id for version in result.versions if version.media_asset_id]
     if version_asset_ids:
         executor.submit(queue_scrub_sprites_for_assets, version_asset_ids)
-
-
-def _flatten_version_payloads(data: ShotUpdate) -> list[dict]:
-    return list(data.versions or []) if data.versions is not None else []
 
 
 def _get_or_create_main_tracker(db: Session, project_id: str, *, can_create: bool) -> HorizonTracker:
@@ -432,7 +425,7 @@ def add_shot_to_tracker(project_id: str, tracker_name: str, data: ShotCreate, vu
             ctx,
             shot,
             file_path=data.file_path,
-            label=str(data.version),
+            notes=data.version_notes,
             created_by=user.get('id') or user.get('username'),
         ))
         db.refresh(shot)
@@ -466,9 +459,9 @@ def bulk_update_shot_versions(project_id: str, tracker_name: str, data: BulkVers
     """Add new versions to shots from the media files in one folder.
 
     `tracker_name` is the tracker id or name. Only files directly in the folder
-    are read. A file matches a shot when its name without extension equals the
-    shot code or the name of the latest version file, in any case. Files that a
-    shot already has are skipped. The result lists files that match no shot.
+    are read. Match the shot code first, then the latest file name. Ignore
+    case and file extensions. The current file is skipped. A file used on an
+    older version becomes a new version. The result lists unmatched files.
     """
     user, auth_mode = get_request_user(vueio_session, x_vueio_agent_key)
     _project, access_role = require_horizon_project_access(db, project_id, user, auth_mode=auth_mode, required_role='editor')
@@ -493,6 +486,7 @@ def update_shot_in_tracker(project_id: str, tracker_name: str, shot_id: str, dat
     `tracker_name` is the tracker id or name and `shot_id` is the shot id or
     code. Send only the fields to change. To assign or unassign people without
     a full list, use add_assignee_user_ids and remove_assignee_user_ids.
+    A file_path always appends a new version. Use version_notes for its changelog.
     """
     user, auth_mode = get_request_user(vueio_session, x_vueio_agent_key)
     project, access_role = require_horizon_project_access(db, project_id, user, auth_mode=auth_mode, required_role='viewer')
@@ -502,6 +496,8 @@ def update_shot_in_tracker(project_id: str, tracker_name: str, shot_id: str, dat
         raise HTTPException(status_code=403, detail='Editor access required')
 
     if data.shot_order:
+        if data.file_path:
+            raise HTTPException(status_code=400, detail='Reorder shots and add a version in separate requests.')
         if _is_project_artist(user):
             raise HTTPException(status_code=403, detail='Project content management access required')
         ctx = _shot_command_context(project_id=project_id, tracker=tracker, access_role=access_role, user=user, auth_mode=auth_mode)
@@ -563,11 +559,6 @@ def update_shot_in_tracker(project_id: str, tracker_name: str, shot_id: str, dat
             raise HTTPException(status_code=403, detail='Members with review access can only update shot status, tag, and versions')
         if data.file_path:
             data.file_path = _ensure_artist_workspace_rel_path(db, project_id, user, data.file_path, allow_workspace_root=False)
-        if data.versions is not None:
-            for item in _flatten_version_payloads(data):
-                file_path = (item.get('file_path') or '').strip()
-                if file_path:
-                    _ensure_artist_workspace_rel_path(db, project_id, user, file_path, allow_workspace_root=False)
 
     if data.new_shot_id and data.new_shot_id != shot.shot_code:
         shot_code = data.new_shot_id
@@ -595,7 +586,6 @@ def update_shot_in_tracker(project_id: str, tracker_name: str, shot_id: str, dat
         access_role=access_role,
         user=user,
         auth_mode=auth_mode,
-        can_delete_versions=_access_role_meets(access_role, 'owner') and not _is_project_artist(user),
     )
     service = ShotCommandService(db)
     result = ShotCommandResult(shots=[shot])
@@ -613,28 +603,17 @@ def update_shot_in_tracker(project_id: str, tracker_name: str, shot_id: str, dat
         )
         shot = result.shots[0]
 
-    if data.versions is not None:
-        desired_versions = _flatten_version_payloads(data)
-        result.extend(service.sync_versions(
-            ctx,
-            shot,
-            desired_versions,
-            created_by=user.get('id') or user.get('username'),
-        ))
-    elif data.file_path:
-        requested_label = str(data.version) if data.version is not None else None
+    if data.file_path:
         appended = service.append_version(
             ctx,
             shot,
             file_path=data.file_path,
-            label=requested_label,
             notes=data.version_notes,
             created_by=user.get('id') or user.get('username'),
         )
         result.extend(appended)
         db.refresh(shot)
-    media_changed = data.versions is not None or bool(data.file_path)
-    _apply_shot_command_result(db, result, project_id=project_id, recompute_duration=media_changed)
+    _apply_shot_command_result(db, result, project_id=project_id, recompute_duration=bool(data.file_path))
 
     return _serialize_horizon_shot(db, shot)
 
@@ -832,7 +811,7 @@ def bulk_delete_shots_from_tracker(project_id: str, tracker_name: str, data: Bul
     project, _access_role = require_horizon_project_access(db, project_id, user, auth_mode=auth_mode, required_role='owner')
     _require_project_content_manager(user)
     tracker = get_horizon_tracker_by_ref(db, project_id, tracker_name)
-    ctx = _shot_command_context(project_id=project_id, tracker=tracker, access_role='owner', user=user, auth_mode=auth_mode, can_delete=True, can_delete_versions=True)
+    ctx = _shot_command_context(project_id=project_id, tracker=tracker, access_role='owner', user=user, auth_mode=auth_mode, can_delete=True)
     result = ShotCommandService(db).bulk_delete_shots(ctx, data.shot_ids)
     _apply_shot_command_result(db, result, project_id=project_id)
     return {'status': 'deleted', 'deleted': len(result.deleted), 'shots': result.deleted, 'source_files_deleted': False}
@@ -1426,7 +1405,7 @@ def delete_shot_from_tracker(project_id: str, tracker_name: str, shot_id: str, v
     project, _access_role = require_horizon_project_access(db, project_id, user, auth_mode=auth_mode, required_role='owner')
     _require_project_content_manager(user)
     tracker = get_horizon_tracker_by_ref(db, project_id, tracker_name)
-    ctx = _shot_command_context(project_id=project_id, tracker=tracker, access_role='owner', user=user, auth_mode=auth_mode, can_delete=True, can_delete_versions=True)
+    ctx = _shot_command_context(project_id=project_id, tracker=tracker, access_role='owner', user=user, auth_mode=auth_mode, can_delete=True)
     result = ShotCommandService(db).delete_shot(ctx, shot_id)
     _apply_shot_command_result(db, result, project_id=project_id)
     return {'status': 'deleted'}

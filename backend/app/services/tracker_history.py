@@ -29,6 +29,7 @@ from app.models import (
     VersionRegistryEntry,
 )
 from app.services.horizons.extras import EXTRA_EVENT_TYPES
+from app.services.naming import number_legacy_versions
 
 
 SNAPSHOT_FORMAT_VERSION = 1
@@ -544,6 +545,17 @@ def _target_state(db: Session, event: TrackerEvent) -> dict[str, Any]:
         # Points saved before trackers had descriptions compare and restore as no description.
         if isinstance(state.get('tracker'), dict):
             state['tracker'].setdefault('description', None)
+        # Authenticate and validate the original snapshot before converting
+        # its labels. Preview and restore use the same in-memory copy.
+        _validate_target_state(db, state, project_id=event.project_id, tracker_id=event.tracker_id)
+        by_shot = defaultdict(list)
+        for version in state['versions']:
+            by_shot[version['shot_id']].append(version)
+        for shot in state['shots']:
+            versions = by_shot[shot['id']]
+            latest = shot.get('latest_version_label')
+            if number_legacy_versions(versions, latest) and latest is not None:
+                shot['latest_version_label'] = str(len(versions))
         return state
     if event.state_hash == SNAPSHOT_UNAVAILABLE_TOO_LARGE:
         raise HTTPException(status_code=409, detail='This history point was too large to save safely.')
@@ -691,7 +703,6 @@ def preview_tracker_point_restore(
     lock_tracker_for_history(db, project_id=project_id, tracker_id=tracker_id)
     event = _event_for_restore(db, project_id=project_id, tracker_id=tracker_id, event_id=event_id, lock=True)
     target = _target_state(db, event)
-    _validate_target_state(db, target, project_id=project_id, tracker_id=tracker_id)
     current = _capture_restore_state(db, project_id=project_id, tracker_id=tracker_id)
     diff = _state_diff(current, target)
     from app.services.tracker_events import serialize_tracker_event
@@ -1308,7 +1319,6 @@ def restore_tracker_to_point(
             return completed
         raise HTTPException(status_code=409, detail='The tracker changed after you opened this preview. Review the restore again.')
     target = _target_state(db, event)
-    _validate_target_state(db, target, project_id=project_id, tracker_id=tracker_id)
     diff = _state_diff(current, target)
     if not diff['change_count']:
         raise HTTPException(status_code=409, detail='This tracker is already at that history point.')

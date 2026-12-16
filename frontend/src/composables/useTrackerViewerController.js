@@ -1,54 +1,11 @@
 import { computed, nextTick, ref, watch } from 'vue'
-import api, { getApiErrorDetail, getApiErrorMessage } from '../lib/api'
+import api, { getApiErrorMessage } from '../lib/api'
 import { getBrowserResourceRefs } from '../lib/browserResourceRefs'
 import { getMediaKind, mediaEntitiesMatch, normalizeMediaEntity } from '../lib/mediaEntity'
 import { formatVersionDateLabel, formatVersionDateShortLabel } from '../utils/formatters'
 import { copyFilePath, loadNetworkPath } from '../utils/networkPath'
 import { formatVersionLabel } from '../utils/versionLabels'
 import { notify } from '../utils/toasts'
-
-const versionOrderCache = new WeakMap()
-
-function sortShotVersions(shot) {
-  const source = shot?.versions || []
-  const cached = shot && versionOrderCache.get(shot)
-  if (cached?.source === source && cached.sourceLength === source.length && cached.sorted) {
-    return cached.sorted
-  }
-
-  const sorted = [...source].sort((a, b) => {
-    const labelA = parseVersionOrder(a?.label ?? a?.version)
-    const labelB = parseVersionOrder(b?.label ?? b?.version)
-    if (labelA !== null && labelB !== null && labelA !== labelB) return labelA - labelB
-    const createdA = Number(a?.created_at || 0)
-    const createdB = Number(b?.created_at || 0)
-    if (createdA !== createdB) return createdA - createdB
-    return String(a?.label ?? a?.version ?? '').localeCompare(String(b?.label ?? b?.version ?? ''))
-  })
-
-  if (shot) {
-    versionOrderCache.set(shot, {
-      source,
-      sourceLength: source.length,
-      sorted,
-    })
-  }
-  return sorted
-}
-
-export function orderTrackerViewerVersions(shot, { preserveServerOrder = false } = {}) {
-  return preserveServerOrder ? [...(shot?.versions || [])] : sortShotVersions(shot)
-}
-
-function parseVersionOrder(value) {
-  if (value === null || value === undefined) return null
-  const normalized = String(value).trim()
-  if (!normalized) return null
-  const direct = Number(normalized)
-  if (Number.isFinite(direct)) return direct
-  const trailingDigits = normalized.match(/(\d+)(?!.*\d)/)
-  return trailingDigits ? Number(trailingDigits[1]) : null
-}
 
 export function useTrackerViewerController({
   getCurrentProject,
@@ -92,9 +49,8 @@ export function useTrackerViewerController({
   const trackerRef = tracker => tracker?.id || tracker?.slug || tracker?.name || ''
 
   function getShotVersions(shot) {
-    // Shared payloads are already ordered by publication time. Preserve that
-    // order so republishing an older label can intentionally make it current.
-    return orderTrackerViewerVersions(shot, { preserveServerOrder: shareMode() })
+    // The server orders tracker versions by number and shared versions by publication time.
+    return shot?.versions || []
   }
 
   function formatVersionDate(timestamp) {
@@ -151,31 +107,6 @@ export function useTrackerViewerController({
     })
   }
 
-  async function saveShotVersions(shot) {
-    const project = currentProject()
-    const tracker = currentTracker()
-    if (!project || !tracker) return
-
-    const shotRef = shot.id || shot._originalId || shot.shot_id
-    if (!shotRef) return
-
-    try {
-      await api.put(`/api/projects/${project.id}/trackers/${encodeURIComponent(trackerRef(tracker))}/shots/${encodeURIComponent(shotRef)}`, {
-        description: shot.description,
-        status: shot.status,
-        versions: getShotVersions(shot).map((version, index) => ({
-          ...version,
-          label: String(version.label || version.version || index + 1),
-        })),
-      })
-      invalidateTrackerPayloads()
-      shot._originalId = shot.shot_id
-    } catch (error) {
-      console.error('Failed to save shot')
-      if (getApiErrorDetail(error)) notify(getApiErrorMessage(error))
-    }
-  }
-
   function openVersionUpload(shot) {
     if (shareMode()) {
       notify('Share link viewers cannot add versions.')
@@ -190,13 +121,14 @@ export function useTrackerViewerController({
   }
 
   async function deleteShotVersion(shot, version) {
-    if (!shot || !version) return false
+    const project = currentProject()
+    if (!project || !shot?.id || !version?.id) return false
 
     const versions = getShotVersions(shot)
     const versionIndex = versions.findIndex(item => item?.id === version.id)
     const fallbackIndex = versionIndex >= 0 ? versionIndex + 1 : null
     const versionLabel = getVersionDisplayLabel(version, fallbackIndex)
-    if (!confirm(`Remove ${versionLabel} from this shot's tracker history?\n\nThis only updates the tracker and does not delete the source media file.`)) {
+    if (!confirm(`Remove ${versionLabel} from this shot's tracker history?\n\nThis also removes its comments. The source media file stays in the project.`)) {
       return false
     }
 
@@ -204,14 +136,13 @@ export function useTrackerViewerController({
     const deletingCurrentTrackerMedia = Boolean(media?._openedFromTracker && versionMatchesMedia(version, media))
     const nextVersionIndex = Math.max(0, Math.min(versionIndex, versions.length - 2))
 
-    shot.versions = versions.filter(item => item.id !== version.id)
-    shot.versions = shot.versions.map((item, index) => ({
-      ...item,
-      label: String(index + 1),
-      version: index + 1,
-    }))
-
-    await saveShotVersions(shot)
+    try {
+      await api.delete(`/api/horizons/projects/${encodeURIComponent(project.id)}/shots/${encodeURIComponent(shot.id)}/versions/${encodeURIComponent(version.id)}`)
+      invalidateTrackerPayloads()
+    } catch (error) {
+      notify(getApiErrorMessage(error, 'Could not remove this version.'))
+      return false
+    }
 
     const tracker = currentTracker()
     if (tracker) {

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterable
@@ -31,25 +30,6 @@ def tracker_latest_zip_filename(project: HorizonProject, tracker_name: str, file
     return f'{project_part}-{tracker_part}-latest-versions.zip'
 
 
-def _version_sort_key(version: HorizonShotVersion) -> tuple[float, float, str]:
-    raw = str(version.label or '').strip()
-    direct = None
-    try:
-        direct = float(raw)
-    except Exception:
-        match = re.search(r'(\d+(?:\.\d+)?)(?!.*\d)', raw)
-        if match:
-            try:
-                direct = float(match.group(1))
-            except Exception:
-                direct = None
-    return (
-        direct if direct is not None else -1,
-        float(version.created_at or 0),
-        str(version.id or ''),
-    )
-
-
 def _latest_versions_by_shot(
     db: Session,
     project_id: str,
@@ -75,10 +55,7 @@ def _latest_versions_by_shot(
     for version in versions:
         grouped.setdefault(version.shot_id, []).append(version)
     return {
-        shot_id: sorted(
-            items,
-            key=version_publication_sort_key if published_only else _version_sort_key,
-        )[-1]
+        shot_id: max(items, key=version_publication_sort_key if published_only else lambda v: int(v.label))
         for shot_id, items in grouped.items()
         if items
     }

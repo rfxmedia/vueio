@@ -129,7 +129,6 @@ from .horizons.shots import (
     _update_horizon_shot_no_commit,
     list_horizon_shot_versions,
     _create_horizon_shot_version_no_commit,
-    _update_horizon_shot_version_no_commit,
 )
 
 from .horizons.snapshots import (
@@ -244,6 +243,5 @@ __all__ = (
     '_update_horizon_shot_no_commit',
     'list_horizon_shot_versions',
     '_create_horizon_shot_version_no_commit',
-    '_update_horizon_shot_version_no_commit',
     'build_horizon_project_snapshot',
 )

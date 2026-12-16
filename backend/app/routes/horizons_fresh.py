@@ -28,6 +28,7 @@ from app.services.horizons.team import revoke_horizon_project_grant_of_person, s
 from app.services.horizons.trackers import visible_horizon_tracker_shot_counts
 from app.services.media import MODEL_EXTENSIONS, is_image, is_video
 from app.services.media_resolution import resolve_media_target
+from app.services.naming import legacy_version_notes
 from app.services.upload_links import (
     UPLOAD_LINK_CHUNK_SIZE,
     bound_agent_identity,
@@ -164,7 +165,7 @@ class HorizonShotCreate(BaseModel):
     assignee_user_ids: list[str] | None = None
 
 
-class HorizonShotUpdate(BaseModel):
+class HorizonShotUpdate(BaseModel, extra='forbid'):
     description: str | None = None
     status: str | None = Field(None, description='One of: not_started, in_progress, waiting_review, edits_requested, done.')
     category: str | None = Field(None, description='Old name for tag. If you send both, tag is used.')
@@ -173,23 +174,20 @@ class HorizonShotUpdate(BaseModel):
     assignee_user_ids: list[str] | None = Field(None, description='User ids or usernames of admin or member accounts. This list replaces all assignees. An empty list removes them. New assignees get at least editor access to the project.')
 
 
-class HorizonShotVersionCreate(BaseModel):
-    label: str | None = Field(None, description='For example v003. Without it, the next label is used.')
+class HorizonShotVersionCreate(BaseModel, extra='forbid'):
     file_path: str | None = Field(None, description="A video, image or 3D file in the project, relative to the project folder. Use this or media_asset_id.")
     media_asset_id: str | None = None
-    notes: str | None = None
+    notes: str | None = Field(None, description='Changelog for this version. Describe what changed here.')
 
 
-class HorizonShotVersionUpload(BaseModel):
+class HorizonShotVersionUpload(BaseModel, extra='forbid'):
     filename: str = Field(description='The file name with its extension, for example SH010_comp_v003.mov. Folders in it are ignored. A video, image or 3D file.')
     size: int = Field(ge=1, description='The file size in bytes.')
-    label: str | None = Field(None, max_length=100, description='For example v003. Without it, the next label is used.')
-    notes: str | None = Field(None, max_length=1000, description='Version notes, up to 1000 characters.')
+    notes: str | None = Field(None, max_length=1000, description='Changelog for this version. Describe what changed here.')
 
 
-class HorizonShotVersionUpdate(BaseModel):
-    media_asset_id: str | None = Field(None, description='A media asset of this project. The media of a published version cannot change.')
-    notes: str | None = None
+class HorizonShotVersionUpdate(BaseModel, extra='forbid'):
+    notes: str | None = Field(description='Changelog for this version. Send null to clear it.')
 
 
 class HorizonProjectGrantCreate(BaseModel):
@@ -652,16 +650,18 @@ def get_horizons_shot_versions(project_id: str, shot_id: str, vueio_session: str
 def post_horizons_shot_version(project_id: str, shot_id: str, data: HorizonShotVersionCreate, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     """Add a new version to a shot from a file that is already in the project.
 
-    `shot_id` is the shot id or code. The new version becomes the latest. If
+    `shot_id` is the shot id or code. Vue.io assigns the next number (V1, V2, V3)
+    and makes the new version the latest. Reusing an earlier file also creates
+    a new version. Use `notes` for the changelog. If
     it is published at once (the tracker does not hold versions for approval)
     and the shot is in progress, not started or has edits requested, the shot
     moves to waiting_review.
     """
     ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
-    return _add_shot_version(db, project_id, shot_id, ctx, file_path=data.file_path, label=data.label, media_asset_id=data.media_asset_id, notes=data.notes)
+    return _add_shot_version(db, project_id, shot_id, ctx, file_path=data.file_path, media_asset_id=data.media_asset_id, notes=data.notes)
 
 
-def _add_shot_version(db: Session, project_id: str, shot_ref: str, ctx: _AuthCtx, *, file_path: str | None, label: str | None, media_asset_id: str | None = None, notes: str | None = None, upload_item: UploadItem | None = None) -> dict:
+def _add_shot_version(db: Session, project_id: str, shot_ref: str, ctx: _AuthCtx, *, file_path: str | None, media_asset_id: str | None = None, notes: str | None = None, upload_item: UploadItem | None = None) -> dict:
     _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
     shot = require_horizon_shot_view_access(db, project_id, shot_ref, user=ctx.user, access_role=access_role)
     tracker = get_horizon_tracker_by_ref(db, project_id, shot.tracker_id)
@@ -670,7 +670,6 @@ def _add_shot_version(db: Session, project_id: str, shot_ref: str, ctx: _AuthCtx
         command_ctx,
         shot,
         file_path=file_path,
-        label=label,
         media_asset_id=media_asset_id,
         notes=notes,
         created_by=ctx.user.get('id') or ctx.user.get('username'),
@@ -687,7 +686,8 @@ def _add_shot_version(db: Session, project_id: str, shot_ref: str, ctx: _AuthCtx
 def post_horizons_shot_version_upload(project_id: str, shot_id: str, data: HorizonShotVersionUpload, request: Request, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
     """Upload a file from your computer as a new version of a shot.
 
-    `shot_id` is the shot id or code. This call does not send the file. It
+    Vue.io assigns the next number when the upload finishes. Use `notes` for
+    the changelog. `shot_id` is the shot id or code. This call does not send the file. It
     returns `command`, a shell command for bash or zsh on Linux or macOS. In
     the command, set FILE to the path of the local file, then run it. The
     command sends the file in parts of `chunk_size` bytes to `upload_url`, so
@@ -709,10 +709,6 @@ def post_horizons_shot_version_upload(project_id: str, shot_id: str, data: Horiz
     media_name = PurePosixPath(filename)
     if not is_video(media_name) and not is_image(media_name) and media_name.suffix.lower() not in MODEL_EXTENSIONS:
         raise HTTPException(status_code=400, detail='Tracker media must be an image, video, or supported 3D model')
-    # Refuse a used label now, not after the whole file has been sent.
-    label = (data.label or '').strip() or None
-    if label and any(version.label == label for version in list_horizon_shot_versions(db, project_id, shot.id)):
-        raise HTTPException(status_code=400, detail='Version label already exists on shot')
     session, items = create_project_upload_session(
         db,
         project_id=project_id,
@@ -727,7 +723,7 @@ def post_horizons_shot_version_upload(project_id: str, shot_id: str, data: Horiz
     item = items[0]
     item.version_upload_json = json.dumps({
         'user_id': ctx.user['id'], 'agent_key_id': agent['key_id'] if agent else None,
-        'project_id': project_id, 'shot_id': shot.id, 'label': label, 'notes': data.notes,
+        'project_id': project_id, 'shot_id': shot.id, 'notes': data.notes,
     })
     db.commit()
     token, expires_at = issue_upload_link_token(item_id=item.id)
@@ -824,7 +820,7 @@ def _finish_upload_link(db: Session, opened) -> dict:
             finish_extra_upload(db, link, ctx, item)
         else:
             _add_shot_version(db, link['project_id'], link['shot_id'], ctx, file_path=item.final_path,
-                              label=link.get('label'), notes=link.get('notes'), upload_item=item)
+                              notes=legacy_version_notes(link.get('label'), link.get('notes')), upload_item=item)
     finally:
         reset_request_agent_identity(agent_token)
     return _upload_link_progress(db, opened)
@@ -875,40 +871,25 @@ def delete_horizons_shot_version(project_id: str, shot_id: str, version_id: str,
     _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
     shot = require_horizon_shot_view_access(db, project_id, shot_id, user=ctx.user, access_role=access_role)
     tracker = get_horizon_tracker_by_ref(db, project_id, shot.tracker_id)
-    # The app's rule for deleting versions, also used by shot_update.
     can_delete_versions = access_role in {'owner', 'admin'} and not is_restricted_horizon_artist(ctx.user, access_role)
     command_ctx = _horizons_shot_context(project_id, tracker, ctx, access_role, can_delete_versions=can_delete_versions)
-    result = ShotCommandService(db).delete_version(command_ctx, shot, version_id, created_by=ctx.user.get('id') or ctx.user.get('username'))
+    result = ShotCommandService(db).delete_version(command_ctx, shot, version_id)
     _commit_horizons_shot_result(db, result, project_id)
     return {'status': 'deleted', 'shot': _shot_payload(shot, db=db), 'versions': [_version_payload(version) for version in result.versions]}
 
 
-@router.put('/api/horizons/projects/{project_id}/shots/{shot_id}/versions/{version_id}', summary='Update a shot version')
+@router.put('/api/horizons/projects/{project_id}/shots/{shot_id}/versions/{version_id}', summary='Edit the changelog of a shot version')
 def put_horizons_shot_version(project_id: str, shot_id: str, version_id: str, data: HorizonShotVersionUpdate, vueio_session: str = Cookie(None), x_vueio_agent_key: str | None = Header(None), db: Session = Depends(get_db)):
-    """Change the notes or media asset of a shot version.
+    """Edit only the changelog of an existing version.
 
-    `shot_id` is the shot id or code. Send only the fields to change. A published
-    version keeps its media; add a new version instead. The tracker history
-    records the change.
+    `shot_id` is the shot id or code. To change the media, add a new version,
+    even if the current version is pending or the file was used before.
     """
     ctx = _auth_ctx(vueio_session, x_vueio_agent_key)
     _project, access_role = require_horizon_project_access(db, project_id, ctx.user, auth_mode=ctx.auth_mode, required_role='editor')
     shot = require_horizon_shot_view_access(db, project_id, shot_id, user=ctx.user, access_role=access_role)
     tracker = get_horizon_tracker_by_ref(db, project_id, shot.tracker_id)
     command_ctx = _horizons_shot_context(project_id, tracker, ctx, access_role)
-    result = ShotCommandService(db).update_version(
-        command_ctx,
-        shot,
-        version_id,
-        media_asset_id=data.media_asset_id,
-        notes=data.notes,
-        fields_set=set(data.model_fields_set),
-    )
-    version = result.versions[0]
-    _commit_horizons_shot_result(
-        db,
-        result,
-        project_id,
-        recompute_duration='media_asset_id' in data.model_fields_set,
-    )
-    return _version_payload(version)
+    result = ShotCommandService(db).update_version_notes(command_ctx, shot, version_id, notes=data.notes)
+    _commit_horizons_shot_result(db, result, project_id, recompute_duration=False)
+    return _version_payload(result.versions[0])

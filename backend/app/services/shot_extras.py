@@ -41,7 +41,7 @@ class ShotExtrasService(ShotCommandBase):
         if version_id:
             version = query.filter(HorizonShotVersion.id == version_id).first()
         else:
-            version = query.order_by(HorizonShotVersion.created_at.desc(), HorizonShotVersion.id.desc()).first()
+            version = query.filter(HorizonShotVersion.label == shot.latest_version_label).first()
         if version is None:
             raise HTTPException(status_code=404 if version_id else 409, detail='Version not found' if version_id else 'Add a version to this shot first')
         return version
