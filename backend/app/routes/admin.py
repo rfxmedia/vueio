@@ -10,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.db import get_db
-from app.models import HorizonShot, MediaAsset, ShareLink
+from app.models import HorizonProject, HorizonShot, MediaAsset, ShareLink, TranscodeJob
 from app.services.agent_keys import (
     create_agent_key,
     delete_agent_key,
@@ -481,3 +481,85 @@ def delete_admin_theme(vueio_session: str | None = Cookie(None), db: Session = D
     user = _require_admin_session(vueio_session)
     record = reset_app_theme(db, updated_by=user['id'])
     return serialize_app_theme(record)
+
+
+@router.get('/api/admin/diagnostics', summary='Read system, storage and media diagnostics')
+def get_admin_diagnostics(vueio_session: str | None = Cookie(None), db: Session = Depends(get_db)):
+    """Return read-only operational diagnostics for storage, media processing, transcodes and offline projects.
+
+    Exposes no credentials or host filesystem paths. Administrators only.
+    """
+    import os
+    from sqlalchemy import func, text
+    from app.routes.health import BOOT_ID
+    from app.routes.project_storage import _root_payload
+    from app.services.network_paths import network_paths_by_root
+    from app.services.projects import configured_project_storage_catalog
+
+    _require_admin_session(vueio_session)
+    try:
+        db.execute(text('SELECT 1'))
+        database_ok = True
+    except Exception:
+        database_ok = False
+    data_dir_writable = settings.DATA_DIR.is_dir() and os.access(settings.DATA_DIR, os.R_OK | os.W_OK)
+
+    catalog = configured_project_storage_catalog()
+    network_paths = network_paths_by_root(db)
+    storage_roots = [_root_payload(name, item, network_paths.get(name)) for name, item in catalog.items()]
+    root_available = {item['id']: item['available'] for item in storage_roots}
+
+    proc = processing_status()
+    media_processing = {
+        'mode': proc.get('mode'),
+        'device': proc.get('device'),
+        'auto_cleanup_previews': proc.get('auto_cleanup_previews'),
+        'checking': proc.get('checking'),
+        'checked_at': proc.get('checked_at'),
+        'check_error': proc.get('check_error'),
+        'device_count': len(proc.get('devices') or []),
+        'recent_activity_count': len(proc.get('activity') or []),
+    }
+
+    transcode_counts = {
+        status or 'unknown': int(count)
+        for status, count in db.query(TranscodeJob.status, func.count(TranscodeJob.id)).group_by(TranscodeJob.status).all()
+    }
+
+    unavailable_by_project = {
+        pid: int(count)
+        for pid, count in (
+            db.query(MediaAsset.project_id, func.count(MediaAsset.id))
+            .filter(MediaAsset.unavailable_at.isnot(None))
+            .group_by(MediaAsset.project_id)
+            .all()
+        )
+    }
+    projects = db.query(HorizonProject).order_by(HorizonProject.title.asc()).all()
+    offline_projects = []
+    for proj in projects:
+        root_key = (proj.storage_root or 'data').strip().lower()
+        root_ok = True if root_key == 'data' else root_available.get(root_key, False)
+        unavail = unavailable_by_project.get(proj.id, 0)
+        if not root_ok or unavail > 0:
+            offline_projects.append({
+                'id': proj.id,
+                'title': proj.title,
+                'storage_root': root_key,
+                'storage_path': proj.storage_path,
+                'storage_available': root_ok,
+                'unavailable_asset_count': unavail,
+            })
+
+    return {
+        'version': settings.VUEIO_VERSION,
+        'boot_id': BOOT_ID,
+        'database_ok': database_ok,
+        'data_dir_writable': data_dir_writable,
+        'storage_roots': storage_roots,
+        'media_processing': media_processing,
+        'transcodes': transcode_counts,
+        'project_count': len(projects),
+        'offline_project_count': len(offline_projects),
+        'offline_projects': offline_projects[:50],
+    }

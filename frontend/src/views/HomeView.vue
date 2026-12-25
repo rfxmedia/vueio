@@ -170,6 +170,44 @@
             </div>
           </section>
 
+          <section v-if="activeReviews.length" class="home-section" aria-labelledby="home-reviews-title">
+            <header class="home-section-header">
+              <div>
+                <h2 id="home-reviews-title">Private reviews</h2>
+              </div>
+              <button type="button" class="v-btn v-btn-quiet v-btn-sm" @click="goToReviews">
+                View all
+              </button>
+            </header>
+
+            <div class="v-surface-panel home-recent-list">
+              <button
+                v-for="item in activeReviews"
+                :key="item.id"
+                type="button"
+                class="home-recent-row"
+                :aria-label="`Open private review ${item.title}`"
+                @click="openPrivateReview(item.id)"
+              >
+                <span
+                  class="home-recent-icon"
+                  :style="identityColorStyle(item.id, '--home-signal-color')"
+                  aria-hidden="true"
+                >
+                  <svg class="icon"><use href="#icon-video" /></svg>
+                </span>
+                <span class="home-recent-copy">
+                  <strong>{{ item.title }}</strong>
+                  <span>{{ reviewSubtitle(item) }}</span>
+                </span>
+                <span v-if="item.open_note_count" class="v-status v-status-review home-review-badge">
+                  {{ item.open_note_count }}
+                </span>
+                <svg class="icon home-chevron" aria-hidden="true"><use href="#icon-chevron-right" /></svg>
+              </button>
+            </div>
+          </section>
+
           <section class="home-section home-overview" aria-labelledby="home-overview-title">
             <header class="home-section-header">
               <div>
@@ -311,6 +349,7 @@
 <script setup>
 import VMediaThumbnail from '../components/media/VMediaThumbnail.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import api, { isCanceledRequest } from '../lib/api'
 import { getTrackerEventColor, getTrackerEventIcon, getTrackerStatusLabel as formatStatus } from '../lib/trackerCatalogs'
 import { useActivityStore } from '../ownership/activity'
@@ -322,10 +361,11 @@ import { useViewerStore } from '../ownership/viewer'
 import { formatActivityRelativeTimestamp, formatLocaleDate } from '../utils/formatters'
 import { identityColorStyle } from '../utils/semanticColors'
 
+const router = useRouter()
 const { currentUser, canCreateProjects } = useSessionAuthStore()
 const { projects, openProject, openCreateProjectModal } = useProjectWorkspaceStore()
 const { openProjectTracker } = useTrackerStore()
-const { goToProjects } = useAppChromeStore()
+const { goToProjects, goToReviews } = useAppChromeStore()
 const {
   globalActivityUnreadCount,
   toggleGlobalActivityTray,
@@ -340,6 +380,7 @@ const recentItems = ref([])
 const recentLoading = ref(true)
 const activityItems = ref([])
 const activityLoading = ref(true)
+const activeReviews = ref([])
 
 const firstName = computed(() => {
   const name = String(currentUser.value?.display_name || currentUser.value?.username || 'there').trim()
@@ -576,8 +617,34 @@ function activityContext(item) {
   return [item?.project_title || 'Project', item?.tracker_name].filter(Boolean).join(' · ')
 }
 
+async function loadActiveReviews() {
+  try {
+    const { data } = await api.get('/api/reviews', {
+      params: { limit: 4 },
+      signal: unmountController.signal,
+    })
+    if (unmountController.signal.aborted) return
+    activeReviews.value = Array.isArray(data?.reviews) ? data.reviews.slice(0, 4) : []
+  } catch (error) {
+    if (!isCanceledRequest(error, unmountController.signal)) activeReviews.value = []
+  }
+}
+
+function openPrivateReview(id) {
+  router.push(`/reviews/${id}`)
+}
+
+function reviewSubtitle(item) {
+  const parts = []
+  const count = Number(item?.item_count || 0)
+  if (count) parts.push(`${count} ${count === 1 ? 'file' : 'files'}`)
+  if (item?.latest_round) parts.push(`Round ${item.latest_round}`)
+  if (item?.updated_at) parts.push(formatActivityRelativeTimestamp(item.updated_at))
+  return parts.join(' · ') || 'Private review'
+}
+
 onMounted(() => {
-  void Promise.all([loadAssignedWork(), loadRecentItems(), loadActivity()])
+  void Promise.all([loadAssignedWork(), loadRecentItems(), loadActivity(), loadActiveReviews()])
 })
 
 onBeforeUnmount(() => {
@@ -796,6 +863,12 @@ onBeforeUnmount(() => {
   font-size: var(--v-text-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.home-review-badge {
+  flex-shrink: 0;
+  font-size: var(--v-text-xs);
+  padding: 2px 7px;
 }
 
 .home-chevron {
@@ -1291,7 +1364,13 @@ button.home-snapshot-item:hover {
     justify-content: start;
   }
 
-  .home-edit-shot > .home-chevron {
+  .home-edit-shot > .home-review-badge {
+  flex-shrink: 0;
+  font-size: var(--v-text-xs);
+  padding: 2px 7px;
+}
+
+.home-chevron {
     grid-column: 3;
     grid-row: 1;
   }

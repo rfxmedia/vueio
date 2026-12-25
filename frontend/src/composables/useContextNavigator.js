@@ -1,4 +1,5 @@
-import { computed, inject, provide, reactive, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import api, { buildShareCredentialQuery } from '../lib/api'
 import { useAppChromeStore } from '../ownership/appChrome'
 import { useFileBrowserStore } from '../ownership/fileBrowser'
@@ -195,7 +196,9 @@ function countLabel(value) {
 const contextNavigatorKey = Symbol('vueio.contextNavigator')
 
 function createContextNavigator() {
-  const { activeModule, goToProjects } = useAppChromeStore()
+  const route = useRoute()
+  const router = useRouter()
+  const { activeModule, goToProjects, goToReviews } = useAppChromeStore()
   const { currentUser } = useSessionAuthStore()
   const { shareMode } = useShareAccessContext()
   const { currentProject, currentTracker, currentPage } = useProjectTrackerSelectionStore()
@@ -461,10 +464,87 @@ function createContextNavigator() {
     },
   }))
 
+  const reviewsList = ref([])
+  let reviewsAbort = null
+
+  async function loadNavigatorReviews(force = false) {
+    if (!currentUser.value || shareMode.value) return
+    const cacheKey = workspaceCacheKey('reviews-nav', currentUser.value.id)
+    const cached = force ? null : readWorkspacePayload(cacheKey)
+    if (cached) reviewsList.value = cached
+    reviewsAbort?.abort()
+    const controller = new AbortController()
+    reviewsAbort = controller
+    try {
+      const { data } = await api.get('/api/reviews', { params: { limit: 30 }, signal: controller.signal })
+      if (controller.signal.aborted) return
+      const list = Array.isArray(data?.reviews) ? data.reviews : []
+      reviewsList.value = list
+      writeWorkspacePayload(cacheKey, list)
+    } catch {
+      // Best-effort navigator population.
+    }
+  }
+
+  function handleReviewsChanged() {
+    if (activeModule.value === 'reviews') void loadNavigatorReviews(true)
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('vueio:reviews-changed', handleReviewsChanged)
+    onBeforeUnmount(() => {
+      window.removeEventListener('vueio:reviews-changed', handleReviewsChanged)
+      reviewsAbort?.abort()
+    })
+  }
+  watch([activeModule, () => currentUser.value?.id, () => route.params.reviewId], ([mod]) => {
+    if (mod === 'reviews') void loadNavigatorReviews(false)
+  }, { immediate: true })
+
+  function reviewCoverThumbnail(entry) {
+    const p = entry?.preview
+    if (!p?.path || (!p.is_video && !p.is_image && !p.is_model)) return ''
+    return getThumbnailUrl({
+      ...p,
+      _reviewBase: `/api/reviews/${entry.id}/versions/${p.version_id}`,
+      _projectId: p.source_project_id || null,
+    })
+  }
+
+  const reviewsContext = computed(() => {
+    const activeId = String(route.params.reviewId || '')
+    const items = (reviewsList.value || []).map((entry) => ({
+      key: `review:${entry.id}`,
+      label: entry.title,
+      meta: entry.open_note_count
+        ? `${entry.open_note_count} open`
+        : countLabel(entry.item_count),
+      icon: '#icon-video',
+      thumbnail: reviewCoverThumbnail(entry),
+      tone: 'accent',
+      active: Boolean(activeId) && activeId === entry.id,
+      run: () => router.push(`/reviews/${entry.id}`),
+    }))
+    const groups = items.length
+      ? [{ key: 'reviews:active', label: 'Active reviews', icon: '#icon-video', tone: 'accent', items }]
+      : []
+    return {
+      key: 'reviews',
+      eyebrow: 'Private',
+      title: 'Reviews',
+      icon: '#icon-video',
+      scope: { run: goToReviews },
+      back: activeId ? { label: 'All reviews', run: goToReviews } : null,
+      groups,
+      tree: null,
+      emptyLabel: 'No active reviews',
+    }
+  })
+
   const navigatorContext = computed(() => {
     if (!currentUser.value || shareMode.value) return null
     if (activeModule.value === 'projects') return currentProject.value ? projectContext.value : projectsContext.value
     if (activeModule.value === 'files') return filesContext.value
+    if (activeModule.value === 'reviews') return reviewsContext.value
     return null
   })
 

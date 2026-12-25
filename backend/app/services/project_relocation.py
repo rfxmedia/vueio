@@ -38,6 +38,8 @@ from app.services.projects import (
 MigrationProgress = Callable[[int, int, int], None]
 _migration_jobs: dict[str, dict] = {}
 _migration_jobs_lock = threading.Lock()
+_storage_jobs: dict[str, dict] = {}
+_storage_jobs_lock = threading.Lock()
 VUEIO_PROJECT_METADATA_FILENAMES = {
     '.horizons-entity-thumbnails.json',
     '.links.json',
@@ -608,4 +610,133 @@ def get_project_migration_job(project_id: str, job_id: str) -> dict:
         job = _migration_jobs.get(job_id)
         if job is None or job['project_id'] != project_id:
             raise HTTPException(status_code=404, detail='Project migration job not found')
+        return dict(job)
+
+
+def summarize_relocation_result(result: dict) -> dict:
+    """Return counts, plan_id, and only missing/problem items (omitting large matched lists)."""
+    summary = {k: v for k, v in result.items() if k not in {'matched', 'link_matches', 'retained'}}
+    if 'retained' in result and 'retained_count' not in summary:
+        summary['retained_count'] = len(result['retained'])
+    if isinstance(summary.get('missing'), list) and len(summary['missing']) > 100:
+        summary['missing_truncated'] = len(summary['missing']) - 100
+        summary['missing'] = summary['missing'][:100]
+    if isinstance(summary.get('link_missing'), list) and len(summary['link_missing']) > 100:
+        summary['link_missing_truncated'] = len(summary['link_missing']) - 100
+        summary['link_missing'] = summary['link_missing'][:100]
+    summary['summary_only'] = True
+    return summary
+
+
+def _update_storage_job(job_id: str, **patch) -> None:
+    with _storage_jobs_lock:
+        current = _storage_jobs.get(job_id)
+        if current is not None:
+            current.update(patch, updated_at=time.time())
+
+
+def start_project_storage_job(
+    project_id: str,
+    kind: str,
+    storage_root: str,
+    storage_path: str,
+    *,
+    dry_run: bool = True,
+    revoke_shares: bool = False,
+    expected_plan_id: str | None = None,
+    summary_only: bool = False,
+) -> tuple[dict, bool]:
+    with _storage_jobs_lock:
+        for job in _storage_jobs.values():
+            if job['project_id'] == project_id and job['status'] in {'queued', 'running'}:
+                if (job['kind'], job['root'], job['path'], job['dry_run'], job['revoke_shares'], job['expected_plan_id']) == (
+                    kind, storage_root, storage_path, dry_run, revoke_shares, expected_plan_id
+                ):
+                    return dict(job), False
+                raise HTTPException(status_code=409, detail='Another storage job is already running for this project. Wait for it to finish.')
+        job_id = str(uuid.uuid4())
+        now = time.time()
+        job = {
+            'job_id': job_id,
+            'kind': kind,
+            'project_id': project_id,
+            'root': storage_root,
+            'path': storage_path,
+            'dry_run': dry_run,
+            'revoke_shares': revoke_shares,
+            'expected_plan_id': expected_plan_id,
+            'summary_only': summary_only,
+            'status': 'queued',
+            'created_at': now,
+            'updated_at': now,
+        }
+        _storage_jobs[job_id] = job
+        if len(_storage_jobs) > 100:
+            finished = sorted(
+                (item for item in _storage_jobs.values() if item['status'] in {'complete', 'error'}),
+                key=lambda item: item['updated_at'],
+            )
+            for item in finished[:len(_storage_jobs) - 100]:
+                _storage_jobs.pop(item['job_id'], None)
+        return dict(job), True
+
+
+def run_project_storage_job(job_id: str) -> None:
+    from app.db import SessionLocal
+    from app.services.missing_media_relink import commit_missing_media_relink, plan_missing_media_relink
+
+    with _storage_jobs_lock:
+        job = dict(_storage_jobs.get(job_id) or {})
+    if not job:
+        return
+    _update_storage_job(job_id, status='running')
+    db = SessionLocal()
+    try:
+        project = db.query(HorizonProject).filter(HorizonProject.id == job['project_id']).first()
+        if project is None:
+            raise HTTPException(status_code=404, detail='Horizons project not found')
+        if job['kind'] == 'relocate':
+            result = (
+                plan_project_relocation(db, project, job['root'], job['path'])
+                if job['dry_run']
+                else commit_project_relocation(
+                    db,
+                    project,
+                    job['root'],
+                    job['path'],
+                    revoke_shares=bool(job.get('revoke_shares')),
+                    expected_plan_id=job.get('expected_plan_id'),
+                )
+            )
+        elif job['kind'] == 'relink':
+            result = (
+                plan_missing_media_relink(db, project, job['root'], job['path'])
+                if job['dry_run']
+                else commit_missing_media_relink(
+                    db,
+                    project,
+                    job['root'],
+                    job['path'],
+                    expected_plan_id=job.get('expected_plan_id'),
+                )
+            )
+        else:
+            raise ValueError(f'Unknown storage job kind: {job["kind"]}')
+        if job.get('summary_only'):
+            result = summarize_relocation_result(result)
+        _update_storage_job(job_id, status='complete', result=result)
+    except Exception as exc:
+        db.rollback()
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        status_code = exc.status_code if isinstance(exc, HTTPException) else 500
+        _update_storage_job(job_id, status='error', error=detail, status_code=status_code)
+    finally:
+        db.close()
+
+
+def get_project_storage_job(project_id: str, job_id: str) -> dict:
+    with _storage_jobs_lock:
+        job = _storage_jobs.get(job_id)
+        if job is None or job['project_id'] != project_id:
+            raise HTTPException(status_code=404, detail='Project storage job not found')
         return dict(job)

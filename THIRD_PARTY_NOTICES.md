@@ -67,3 +67,13 @@ CMakeLists.txt. The decoder is installed as a Debian package with upstream
 versions in its package metadata. Alembic and earcut notices are retained in
 `/usr/share/doc/vueio-model-preview`; Imath and zlib retain Debian's notices.
 No Blender runtime, HDRI photographs, or third-party 3D models are bundled.
+
+## MCP Code Mode sandbox
+
+The `/api/mcp` server uses `pydantic-monty` 1.7.0 (`pydantic-monty`,
+`pydantic-monty-client`, and `pydantic-monty-runtime`) to run agent-authored
+Python inside an isolated Rust interpreter with no host filesystem, network, or
+environment access. `pydantic-monty` and `pydantic-monty-client` are licensed
+under MIT; `pydantic-monty-runtime` is licensed under MIT, Python-2.0.1, and
+Apache-2.0. Their licenses are retained in their `.dist-info` directories inside
+the engine image.

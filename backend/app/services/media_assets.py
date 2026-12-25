@@ -19,6 +19,7 @@ from app.models import (
     HorizonShotVersion,
     MediaAsset,
     MediaMetadata,
+    ReviewVersion,
     ShareLink,
     ShotRegistryEntry,
     VersionRegistryEntry,
@@ -327,6 +328,7 @@ def _media_asset_reference_score(db: Session, asset_id: str) -> int:
         db.query(ShareLink).filter(ShareLink.media_asset_id == asset_id).filter(ShareLink.is_active.isnot(False)).count() * 100
         + db.query(HorizonShot).filter(HorizonShot.latest_media_asset_id == asset_id).count() * 80
         + db.query(HorizonShotVersion).filter(HorizonShotVersion.media_asset_id == asset_id).count() * 60
+        + db.query(ReviewVersion).filter(ReviewVersion.media_asset_id == asset_id).count() * 60
         + db.query(HorizonShotExtraFile).filter(HorizonShotExtraFile.media_asset_id == asset_id).count() * 40
         + db.query(Comment).filter(Comment.horizons_media_asset_id == asset_id).count() * 20
         + db.query(ShotRegistryEntry).filter(ShotRegistryEntry.latest_media_asset_id == asset_id).count() * 20
@@ -373,6 +375,7 @@ def media_asset_reference_clause(db: Session):
         *(db.query(column).filter(column == MediaAsset.id).exists() for column in (
             HorizonShot.latest_media_asset_id,
             HorizonShotVersion.media_asset_id,
+            ReviewVersion.media_asset_id,
             HorizonShotExtraFile.media_asset_id,
             Comment.horizons_media_asset_id,
             ShareLink.media_asset_id,
@@ -421,10 +424,11 @@ def validate_media_asset_source(db: Session, asset: MediaAsset, full_path: Path 
         .first()
     )
     if asset.unavailable_at is not None:
-        if external_project and full_path and full_path.exists() and full_path.is_file():
+        can_self_heal = bool(external_project) or asset.storage_scope == 'media_root'
+        if can_self_heal and full_path and full_path.exists() and full_path.is_file():
             stat = full_path.stat()
             current_signature = source_signature(full_path)
-            if file_matches_content_identity(full_path, asset.content_hash):
+            if (asset.file_size is None or stat.st_size == asset.file_size) and file_matches_content_identity(full_path, asset.content_hash):
                 # A later registration can already own this path. Keep both
                 # identities intact instead of violating the unique live binding.
                 if db.query(MediaAsset.id).filter(

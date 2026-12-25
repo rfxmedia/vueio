@@ -246,6 +246,7 @@ def _build_action(name: str, method: str, route, operation: dict, components: di
     summary = operation.get('summary') or name.replace('_', ' ').capitalize()
     description = (operation.get('description') or '').strip()
     tag = (operation.get('tags') or [''])[0]
+    tool = operation.get('x-mcp-tool')
     return Action(
         name=name,
         method=method,
@@ -253,14 +254,14 @@ def _build_action(name: str, method: str, route, operation: dict, components: di
         summary=summary,
         description=description,
         tag=tag,
-        tool=operation.get('x-mcp-tool'),
+        tool=tool,
         admin_only=path.startswith('/api/admin/'),
         input_schema=input_schema,
         targets=targets,
         body_kind=body_kind,
         slash_parameters=frozenset(re.findall(r'\{(\w+):path\}', route.path)),
-        words=frozenset(_words(name, path, summary, description, tag, ' '.join(properties), ' '.join(_METHOD_WORDS.get(method, ())))),
-        name_words=frozenset(_words(name, path)),
+        words=frozenset(_words(name, tool or '', path, summary, description, tag, ' '.join(properties), ' '.join(_METHOD_WORDS.get(method, ())))),
+        name_words=frozenset(_words(name, tool or '', path)),
     )
 
 
@@ -308,28 +309,105 @@ def visible_actions(catalog: dict[str, Action], *, is_admin: bool) -> list[Actio
 
 
 def find_actions(catalog: dict[str, Action], query: str, *, is_admin: bool, limit: int) -> list[Action]:
+    raw = (query or '').strip().lower()
     words = [word for word in _words(query) if word not in _STOP_WORDS]
-    if not words:
+    if not words and not raw:
         return []
     scored = []
     for index, action in enumerate(visible_actions(catalog, is_admin=is_admin)):
+        exact = 1 if (raw and (action.name.lower() == raw or (action.tool or '').lower() == raw)) else 0
+        prefix = 1 if (raw and not exact and (action.name.lower().startswith(raw) or (action.tool or '').lower().startswith(raw))) else 0
         score = sum(3 if word in action.name_words else 1 if word in action.words else 0 for word in words)
-        if score:
-            # Among equals: the more specific action, then named tools, then registration order.
-            scored.append((-score, len(action.name_words), 0 if action.tool else 1, index, action))
-    scored.sort(key=lambda item: item[:4])
-    return [item[4] for item in scored[:limit]]
+        if exact or prefix or score:
+            # Exact name/tool match first, then prefix, then word score, specificity, named tools, registration order.
+            scored.append((-exact, -prefix, -score, len(action.name_words), 0 if action.tool else 1, index, action))
+    scored.sort(key=lambda item: item[:6])
+    return [item[6] for item in scored[:limit]]
+
+
+def _schema_type(schema: dict) -> str:
+    if not isinstance(schema, dict):
+        return 'any'
+    if 'enum' in schema and isinstance(schema['enum'], list) and schema['enum']:
+        opts = ', '.join(repr(v) for v in schema['enum'][:6])
+        if len(schema['enum']) > 6:
+            opts += ', ...'
+        return f'Literal[{opts}]'
+    if 'anyOf' in schema and isinstance(schema['anyOf'], list):
+        parts = []
+        for sub in schema['anyOf']:
+            label = 'None' if isinstance(sub, dict) and sub.get('type') == 'null' else _schema_type(sub)
+            if label not in parts:
+                parts.append(label)
+        return ' | '.join(parts) or 'any'
+    kind = schema.get('type')
+    if kind == 'string':
+        return 'str'
+    if kind == 'integer':
+        return 'int'
+    if kind == 'number':
+        return 'float'
+    if kind == 'boolean':
+        return 'bool'
+    if kind == 'array':
+        return f'list[{_schema_type(schema.get("items") or {})}]'
+    if kind == 'object':
+        props = schema.get('properties')
+        if isinstance(props, dict) and props:
+            keys = ', '.join(list(props)[:5])
+            if len(props) > 5:
+                keys += ', ...'
+            return f'dict[{keys}]'
+        return 'dict'
+    return 'any'
+
+
+def format_signature(action: Action, *, detailed: bool = False) -> str:
+    """Format an action as a compact Python-style call signature for Code Mode discovery."""
+    props = action.input_schema.get('properties') or {}
+    required = set(action.input_schema.get('required') or ())
+    params: list[str] = []
+    # Required parameters first, then optional parameters.
+    ordered = [*(k for k in props if k in required), *(k for k in props if k not in required)]
+    for param_name in ordered:
+        spec = props[param_name]
+        type_str = _schema_type(spec)
+        if param_name in required:
+            params.append(f'{param_name}: {type_str}')
+        else:
+            default = spec.get('default') if isinstance(spec, dict) else None
+            if default is None and 'None' not in type_str:
+                type_str = f'{type_str} | None'
+            params.append(f'{param_name}: {type_str} = {default!r}')
+    flags = ['read' if action.reads else 'write']
+    if action.admin_only:
+        flags.append('admin')
+    if action.tool and action.tool != action.name:
+        flags.append(f'alias: {action.tool}')
+    header = f'{action.name}({", ".join(params)}) -> {action.method} {action.path} [{", ".join(flags)}]'
+    lines = [header, f'  {action.summary}']
+    if detailed:
+        if action.description:
+            for line in action.description.splitlines():
+                lines.append(f'  {line}' if line.strip() else '')
+        for param_name in ordered:
+            spec = props[param_name]
+            desc = (spec.get('description') or '').strip() if isinstance(spec, dict) else ''
+            if desc:
+                lines.append(f'  - {param_name}: {desc}')
+    return '\n'.join(lines)
 
 
 def describe(action: Action) -> dict:
     return {
         'action': action.name,
         'kind': 'read' if action.reads else 'write',
-        'run_with': 'call_read_action' if action.reads else 'call_write_action',
+        'run_with': 'execute_read' if action.reads else 'execute_write',
         'method': action.method,
         'path': action.path,
         'summary': action.summary,
         'description': action.description,
+        'signature': format_signature(action),
         'inputs': action.input_schema,
         **({'tool': action.tool} if action.tool else {}),
     }
@@ -360,7 +438,7 @@ def build_request(action: Action, arguments: dict, *, idempotency_key: str | Non
     arguments = dict(arguments or {})
     unknown = sorted(set(arguments) - set(action.targets))
     if unknown:
-        raise ActionInputError(f'{action.name} has no input named {", ".join(unknown)}. Call describe_action to see its inputs.')
+        raise ActionInputError(f'{action.name} has no input named {", ".join(unknown)}. Expected: {format_signature(action).splitlines()[0]}')
     # A required JSON field can explicitly allow null, e.g. to clear a
     # changelog. Let the route's input model validate the supplied value.
     missing = [

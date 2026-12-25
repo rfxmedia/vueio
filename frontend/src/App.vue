@@ -51,7 +51,8 @@
     <main v-if="activeModule === 'reviews' && currentUser && !shareMode" v-show="showMainContent" class="projects-view">
       <ReviewsView
         :key="currentUser.id" :projects="projects" :viewer-open="!!currentMedia"
-        :thumbnail="getThumbnailUrl" :open-version="trackerStore.openTrackerViewerVersion" />
+        :thumbnail="getThumbnailUrl" :open-version="trackerStore.openTrackerViewerVersion"
+        :compare-version="trackerStore.startTrackerVersionCompare" />
     </main>
 
     <!-- SETTINGS MODULE -->

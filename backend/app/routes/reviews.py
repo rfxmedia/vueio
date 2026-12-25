@@ -26,7 +26,7 @@ from app.services.media_serving import DownloadAuditSpec, serve_download, serve_
 from app.services.model_annotations import MAX_ANNOTATION_TARGET_LENGTH, validate_annotation_target
 from app.services.reviews import (
     INACTIVE_SECONDS, ReviewCreate, ReviewSubmission, describe_versions, owned, owner_id, review_info,
-    selection, source, submit, version_for,
+    round_summaries, selection, source, submit, summarize_reviews, version_for,
 )
 from app.services.voice_transcription import enqueue_voice_note_transcription
 
@@ -74,14 +74,29 @@ def submit_round(data: ReviewSubmission, request: Request, review=Depends(_revie
 
 
 @router.get('', openapi_extra={'x-mcp-tool': 'reviews_list'})
-def list_reviews(request: Request, archived: bool = False, offset: int = Query(0, ge=0),
-                 limit: int = Query(40, ge=1, le=100), db: Session = Depends(get_db), identity=Depends(get_request_user)):
+def list_reviews(
+    request: Request,
+    archived: bool = False,
+    project_id: str | None = Query(None, max_length=128),
+    q: str | None = Query(None, max_length=160),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(40, ge=1, le=100),
+    db: Session = Depends(get_db),
+    identity=Depends(get_request_user),
+):
     """Your private reviews. Inactive reviews move to the archive after 30 days and their links still work."""
     inactive = or_(Review.archived.is_(True), Review.updated_at < time.time() - INACTIVE_SECONDS)
-    rows = db.query(Review).filter(Review.owner == owner_id(identity[0]), inactive if archived else ~inactive).order_by(
-        Review.updated_at.desc(), Review.id).offset(offset).limit(limit + 1).all()
-    return {'reviews': [review_info(request, row) for row in rows[:limit]],
-            'next_offset': offset + limit if len(rows) > limit else None}
+    query = db.query(Review).filter(Review.owner == owner_id(identity[0]), inactive if archived else ~inactive)
+    if project_id:
+        query = query.filter(Review.project_id == project_id)
+    if q and q.strip():
+        needle = q.strip().lower()
+        query = query.filter(func.lower(Review.title).contains(needle))
+    rows = query.order_by(Review.updated_at.desc(), Review.id).offset(offset).limit(limit + 1).all()
+    return {
+        'reviews': summarize_reviews(db, request, identity, rows[:limit]),
+        'next_offset': offset + limit if len(rows) > limit else None,
+    }
 
 
 @router.get('/{review_id}', openapi_extra={'x-mcp-tool': 'review_get'})
@@ -94,12 +109,46 @@ def get_review(request: Request, round_number: int | None = None, item_id: str |
     else:
         query = selection(db, review, round_number)
     rows = query.limit(limit + 1).offset(offset).all()
-    return {**review_info(request, review, round_number), 'items': describe_versions(db, identity, rows[:limit]),
-            'count': query.order_by(None).count(), 'next_offset': offset + limit if len(rows) > limit else None}
+    return {
+        **review_info(request, review, round_number),
+        'items': describe_versions(db, identity, rows[:limit], review_id=review.id),
+        'rounds': round_summaries(db, review.id),
+        'count': query.order_by(None).count(),
+        'next_offset': offset + limit if len(rows) > limit else None,
+    }
 
 
 class Association(BaseModel):
     project_id: str | None = Field(..., max_length=128)
+
+
+class ReviewUpdate(BaseModel):
+    title: str | None = Field(None, min_length=1, max_length=160)
+    project_id: str | None = Field(None, max_length=128)
+
+
+@router.put('/{review_id}')
+def update_review(
+    data: ReviewUpdate,
+    request: Request,
+    review=Depends(_review),
+    db: Session = Depends(get_db),
+    identity=Depends(get_request_user),
+):
+    """Rename a private review or change its private project label."""
+    fields = set(data.model_fields_set)
+    if 'title' in fields:
+        cleaned = (data.title or '').strip()
+        if not cleaned:
+            raise HTTPException(400, 'Enter a review title.')
+        review.title = cleaned
+    if 'project_id' in fields:
+        if data.project_id:
+            require_horizon_project_access(db, data.project_id, *identity)
+        review.project_id = data.project_id or None
+    if fields:
+        db.commit()
+    return review_info(request, review)
 
 
 @router.put('/{review_id}/project')

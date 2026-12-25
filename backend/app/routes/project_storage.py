@@ -1,26 +1,33 @@
 from __future__ import annotations
 
+import hashlib
 import shutil
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Cookie, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.config import get_settings
+from app.models import HorizonShot, HorizonShotVersion, HorizonTracker, MediaAsset
 from app.services.auth import require_admin, require_auth
 from app.services.host_updates import host_request_json, require_host_admin, require_host_origin
 from app.services.horizons.projects import get_horizon_project, serialize_horizon_project
+from app.services.media_resolution import resolve_media_asset_path
 from app.services.missing_media_relink import commit_missing_media_relink, plan_missing_media_relink
 from app.services.network_paths import NETWORK_PATH_MAX_LENGTH, network_paths_by_root, set_network_path
 from app.services.project_relocation import (
     commit_project_relocation,
     get_project_migration_job,
+    get_project_storage_job,
     plan_internal_storage_migration,
     plan_project_relocation,
     run_project_migration,
+    run_project_storage_job,
     start_project_migration,
+    start_project_storage_job,
+    summarize_relocation_result,
 )
 from app.services.projects import (
     configured_project_storage_catalog,
@@ -116,6 +123,8 @@ class ProjectRelocateRequest(BaseModel):
     dry_run: bool = Field(True, description='True returns a plan and changes nothing.')
     revoke_shares: bool = Field(False, description='True turns off all share links of the project.')
     plan_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$', description='The plan_id from the dry run. If anything changed since then, nothing is applied.')
+    summary_only: bool = Field(False, description='True omits the full matched list and returns counts, plan_id and any missing items.')
+    async_job: bool = Field(False, description='True runs the check or commit in the background and returns a job_id to poll with project_storage_job_status.')
 
 
 class ProjectMigrateStorageRequest(BaseModel):
@@ -130,6 +139,8 @@ class MissingMediaRelinkRequest(BaseModel):
     path: str = Field(description="The project's storage_path, or a subfolder of it.")
     dry_run: bool = Field(True, description='True returns a plan and changes nothing.')
     plan_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$', description='The plan_id from the dry run. If anything changed since then, nothing is applied.')
+    summary_only: bool = Field(False, description='True omits the full matched list and returns counts, plan_id and any missing items.')
+    async_job: bool = Field(False, description='True runs the search or relink in the background and returns a job_id to poll with project_storage_job_status.')
 
 
 def _root_payload(name: str, item: dict, network_path: str | None = None) -> dict:
@@ -230,18 +241,40 @@ def create_storage_folder(data: StorageFolderCreate, vueio_session: str = Cookie
 
 
 @router.post('/api/projects/{project_id}/relocate', summary='Relocate a project')
-def relocate_project(project_id: str, data: ProjectRelocateRequest, vueio_session: str = Cookie(None), db: Session = Depends(get_db)):
+def relocate_project(
+    project_id: str,
+    data: ProjectRelocateRequest,
+    background_tasks: BackgroundTasks,
+    vueio_session: str = Cookie(None),
+    db: Session = Depends(get_db),
+):
     """Point a project at another folder that already holds its files.
 
     Vue.io does not copy files. It matches media records to files in the new
     folder by content. Media without a match becomes missing. With `dry_run`
     true (the default), it only returns a plan. To apply the plan, call again
-    with `dry_run` false and its `plan_id`. Administrators only.
+    with `dry_run` false and its `plan_id`. For large projects or network
+    drives, set `summary_only` true and `async_job` true, then poll
+    project_storage_job_status. Administrators only.
     """
     user = require_admin(vueio_session)
     project = get_horizon_project(db, project_id)
     root = data.root.strip().lower()
     normalized = normalize_project_storage_path(data.path)
+    if data.async_job:
+        job, is_new = start_project_storage_job(
+            project.id,
+            'relocate',
+            root,
+            normalized,
+            dry_run=data.dry_run,
+            revoke_shares=data.revoke_shares,
+            expected_plan_id=data.plan_id,
+            summary_only=data.summary_only,
+        )
+        if is_new:
+            background_tasks.add_task(run_project_storage_job, job['job_id'])
+        return job
     result = plan_project_relocation(db, project, root, normalized) if data.dry_run else commit_project_relocation(
         db,
         project,
@@ -250,22 +283,43 @@ def relocate_project(project_id: str, data: ProjectRelocateRequest, vueio_sessio
         revoke_shares=data.revoke_shares,
         expected_plan_id=data.plan_id,
     )
+    if data.summary_only:
+        result = summarize_relocation_result(result)
     return {**result, 'project': serialize_horizon_project(db, project, user=user)}
 
 
 @router.post('/api/projects/{project_id}/relink-media', summary='Find moved project media')
-def relink_missing_project_media(project_id: str, data: MissingMediaRelinkRequest, vueio_session: str = Cookie(None), db: Session = Depends(get_db)):
+def relink_missing_project_media(
+    project_id: str,
+    data: MissingMediaRelinkRequest,
+    background_tasks: BackgroundTasks,
+    vueio_session: str = Cookie(None),
+    db: Session = Depends(get_db),
+):
     """Search the project folder for media files that moved, and relink them.
 
     Vue.io matches missing media records to files by size and content. `root`
     is the project's `storage_root`. `path` is its `storage_path` or a subfolder
-    of it (see get_project). Use `dry_run` and `plan_id` as in relocate_project.
-    Administrators only.
+    of it (see get_project). Use `dry_run`, `plan_id`, `summary_only` and
+    `async_job` as in relocate_project. Administrators only.
     """
     user = require_admin(vueio_session)
     project = get_horizon_project(db, project_id)
     root = data.root.strip().lower()
     normalized = normalize_project_storage_path(data.path)
+    if data.async_job:
+        job, is_new = start_project_storage_job(
+            project.id,
+            'relink',
+            root,
+            normalized,
+            dry_run=data.dry_run,
+            expected_plan_id=data.plan_id,
+            summary_only=data.summary_only,
+        )
+        if is_new:
+            background_tasks.add_task(run_project_storage_job, job['job_id'])
+        return job
     result = plan_missing_media_relink(db, project, root, normalized) if data.dry_run else commit_missing_media_relink(
         db,
         project,
@@ -273,7 +327,207 @@ def relink_missing_project_media(project_id: str, data: MissingMediaRelinkReques
         normalized,
         expected_plan_id=data.plan_id,
     )
+    if data.summary_only:
+        result = summarize_relocation_result(result)
     return {**result, 'project': serialize_horizon_project(db, project, user=user)}
+
+
+@router.get('/api/projects/{project_id}/storage-jobs/{job_id}', summary='Get storage job status')
+def project_storage_job_status(
+    project_id: str,
+    job_id: str,
+    summary_only: bool = Query(False, description='True omits the full matched list when returning the completed result.'),
+    vueio_session: str = Cookie(None),
+    db: Session = Depends(get_db),
+):
+    """Get the state of a background relocate_project or relink_missing_project_media job.
+
+    `status` is queued, running, complete or error. When complete, `result`
+    holds the plan or commit summary and `project` holds the updated project.
+    Administrators only.
+    """
+    user = require_admin(vueio_session)
+    project = get_horizon_project(db, project_id)
+    job = get_project_storage_job(project_id, job_id)
+    if job['status'] == 'complete':
+        if summary_only and isinstance(job.get('result'), dict):
+            job['result'] = summarize_relocation_result(job['result'])
+        job['project'] = serialize_horizon_project(db, project, user=user)
+    return job
+
+
+@router.get('/api/projects/{project_id}/verify-media', summary='Verify project media and playback readability')
+def verify_project_media(
+    project_id: str,
+    tracker_ref: str | None = Query(None, description='Limit verification to one tracker id, slug or name.'),
+    version_ids: list[str] | None = Query(None, description='Specific shot version IDs to probe directly.'),
+    sample_per_tracker: int = Query(1, ge=0, le=20, description='Number of online versions per tracker to read-probe when version_ids is omitted.'),
+    read_bytes: int = Query(4096, ge=0, le=65536, description='Leading bytes to read from each probed source file to prove storage readability.'),
+    vueio_session: str = Cookie(None),
+    db: Session = Depends(get_db),
+):
+    """Verify project storage availability, version inventory and live file readability.
+
+    Reads the leading bytes of representative or named shot versions directly
+    from the backing storage so administrators can confirm files are actually
+    readable, not just cached. Administrators only.
+    """
+    user = require_admin(vueio_session)
+    project = get_horizon_project(db, project_id)
+    serialized = serialize_horizon_project(db, project, user=user)
+
+    trackers_query = db.query(HorizonTracker).filter(HorizonTracker.project_id == project.id).order_by(HorizonTracker.name.asc())
+    trackers = trackers_query.all()
+    if tracker_ref:
+        ref_lower = tracker_ref.strip().lower()
+        trackers = [
+            t for t in trackers
+            if t.id == tracker_ref or t.slug.lower() == ref_lower or t.name.lower() == ref_lower
+        ]
+        if not trackers:
+            raise HTTPException(status_code=404, detail='Tracker not found')
+    tracker_by_id = {t.id: t for t in trackers}
+    tracker_ids = list(tracker_by_id)
+
+    shots = (
+        db.query(HorizonShot)
+        .filter(HorizonShot.project_id == project.id, HorizonShot.tracker_id.in_(tracker_ids))
+        .all()
+        if tracker_ids else []
+    )
+    shot_by_id = {s.id: s for s in shots}
+    versions = (
+        db.query(HorizonShotVersion)
+        .filter(HorizonShotVersion.project_id == project.id, HorizonShotVersion.tracker_id.in_(tracker_ids))
+        .order_by(HorizonShotVersion.created_at.desc())
+        .all()
+        if tracker_ids else []
+    )
+    asset_ids = {v.media_asset_id for v in versions if v.media_asset_id}
+    assets = (
+        {a.id: a for a in db.query(MediaAsset).filter(MediaAsset.id.in_(asset_ids)).all()}
+        if asset_ids else {}
+    )
+
+    requested_ids = set(version_ids or ())
+    per_tracker: dict[str, dict] = {
+        t.id: {
+            'id': t.id,
+            'name': t.name,
+            'shot_count': 0,
+            'version_count': 0,
+            'online_versions': 0,
+            'offline_versions': 0,
+        }
+        for t in trackers
+    }
+    for shot in shots:
+        if shot.tracker_id in per_tracker:
+            per_tracker[shot.tracker_id]['shot_count'] += 1
+
+    offline_versions: list[dict] = []
+    probe_candidates: list[tuple[HorizonShotVersion, MediaAsset | None]] = []
+    sampled_per_tracker: dict[str, int] = {tid: 0 for tid in tracker_ids}
+    online_total = 0
+    offline_total = 0
+
+    for version in versions:
+        summary = per_tracker.get(version.tracker_id)
+        if summary is None:
+            continue
+        summary['version_count'] += 1
+        asset = assets.get(version.media_asset_id) if version.media_asset_id else None
+        full_path = None
+        if asset is not None:
+            full_path, _, _ = resolve_media_asset_path(asset, project.id, db=db, validate_source=False)
+        exists = bool(full_path and full_path.is_file())
+        if exists:
+            summary['online_versions'] += 1
+            online_total += 1
+            if requested_ids:
+                if version.id in requested_ids:
+                    probe_candidates.append((version, asset))
+            elif sampled_per_tracker[version.tracker_id] < sample_per_tracker:
+                sampled_per_tracker[version.tracker_id] += 1
+                probe_candidates.append((version, asset))
+        else:
+            summary['offline_versions'] += 1
+            offline_total += 1
+            if requested_ids and version.id in requested_ids:
+                probe_candidates.append((version, asset))
+            if len(offline_versions) < 50:
+                shot = shot_by_id.get(version.shot_id)
+                offline_versions.append({
+                    'tracker_name': summary['name'],
+                    'shot_code': shot.shot_code if shot else version.shot_id,
+                    'version_id': version.id,
+                    'label': version.label,
+                    'media_asset_id': version.media_asset_id,
+                    'file_path': asset.file_path if asset else None,
+                    'unavailable_reason': asset.unavailable_reason if asset else 'missing_asset',
+                })
+
+    samples: list[dict] = []
+    for version, asset in probe_candidates:
+        tracker = tracker_by_id.get(version.tracker_id)
+        shot = shot_by_id.get(version.shot_id)
+        entry = {
+            'tracker_name': tracker.name if tracker else version.tracker_id,
+            'shot_code': shot.shot_code if shot else version.shot_id,
+            'version_id': version.id,
+            'label': version.label,
+            'media_asset_id': version.media_asset_id,
+            'file_path': asset.file_path if asset else None,
+            'exists': False,
+            'readable': False,
+            'file_size': None,
+            'bytes_read': 0,
+            'sha256_prefix': None,
+            'error': None,
+        }
+        if asset is None:
+            entry['error'] = 'missing_asset'
+            samples.append(entry)
+            continue
+        full_path, _, _ = resolve_media_asset_path(asset, project.id, db=db, validate_source=False)
+        if not full_path or not full_path.is_file():
+            entry['error'] = asset.unavailable_reason or 'file_not_found'
+            samples.append(entry)
+            continue
+        entry['exists'] = True
+        try:
+            entry['file_size'] = full_path.stat().st_size
+            if read_bytes > 0:
+                with full_path.open('rb') as handle:
+                    chunk = handle.read(read_bytes)
+                entry['bytes_read'] = len(chunk)
+                entry['readable'] = len(chunk) > 0 or entry['file_size'] == 0
+                entry['sha256_prefix'] = hashlib.sha256(chunk).hexdigest()[:16]
+            else:
+                entry['readable'] = True
+        except OSError as exc:
+            entry['error'] = str(exc)
+        samples.append(entry)
+
+    return {
+        'project_id': project.id,
+        'title': project.title,
+        'storage_root': serialized.get('storage_root'),
+        'storage_path': serialized.get('storage_path'),
+        'storage_available': serialized.get('storage_available'),
+        'storage_read_only': serialized.get('storage_read_only'),
+        'has_offline_media': serialized.get('has_offline_media'),
+        'unavailable_asset_count': serialized.get('unavailable_asset_count'),
+        'tracker_count': len(trackers),
+        'shot_count': len(shots),
+        'version_count': len(versions),
+        'online_version_count': online_total,
+        'offline_version_count': offline_total,
+        'trackers': list(per_tracker.values()),
+        'samples': samples,
+        'offline_versions': offline_versions,
+        'offline_versions_truncated': max(0, offline_total - len(offline_versions)),
+    }
 
 
 @router.post('/api/projects/{project_id}/migrate-storage', summary='Copy a project to external storage')

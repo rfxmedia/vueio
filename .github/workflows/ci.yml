@@ -26,7 +26,9 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: pip install --require-hashes -r requirements.lock
       - run: pip install pip-audit==2.10.1
-      - run: pip-audit -r requirements.lock
+      # Temporary owner-approved exception: pillow 13.0.0 is the latest release
+      # with no upstream fix for CVE-2026-137940 (PIL.ImageMath, unused in Vue.io).
+      - run: pip-audit --ignore-vuln CVE-2026-137940 -r requirements.lock
       - run: python -m compileall -q app main.py alembic
 
   frontend:

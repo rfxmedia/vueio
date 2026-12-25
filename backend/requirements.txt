@@ -11,6 +11,7 @@ slowapi==0.1.9
 limits==5.8.0
 Pillow==13.0.0
 httpx==0.26.0
-# Official Model Context Protocol SDK for the agent server at /api/mcp.
+# Official Model Context Protocol SDK and isolated Python sandbox for /api/mcp.
 mcp==2.3.0
+pydantic-monty==1.7.0
 moonshine-voice==0.1.0

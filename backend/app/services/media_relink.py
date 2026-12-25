@@ -27,6 +27,11 @@ def contained_file(root: Path, relative: str) -> Path | None:
         return None
 
 
+def _file_stat_token(target: Path) -> tuple[int, int]:
+    stat = target.stat()
+    return int(stat.st_size), int(getattr(stat, 'st_mtime_ns', int(stat.st_mtime * 1_000_000_000)))
+
+
 class MediaRelinkMatcher:
     """Try known paths first; index and fingerprint fallback candidates once."""
 
@@ -36,18 +41,18 @@ class MediaRelinkMatcher:
         if not self.search_root.is_relative_to(self.root):
             raise HTTPException(status_code=400, detail='Search folder must be inside the project folder.')
         self.files_by_size: dict[int, list[str]] | None = None
-        self.identities: dict[tuple[str, str, str], str] = {}
+        self.identities: dict[tuple[str, tuple[int, int], str], str] = {}
 
     def _identity_matches(self, target: Path, expected: str) -> bool:
-        signature = source_signature(target)
+        token = _file_stat_token(target)
         normalized = expected.strip().lower()
         kind = normalized.split(':', 1)[0] if ':' in normalized else 'sha256'
-        key = (str(target), signature, kind)
+        key = (str(target), token, kind)
         if key not in self.identities:
             identity = read_content_identity(target, normalized)
             if identity is not None:
                 self.identities[key] = identity
-        if source_signature(target) != signature:
+        if _file_stat_token(target) != token:
             raise HTTPException(status_code=409, detail='A file is still changing. Let the copy or save finish, then check the folder again.')
         return self.identities.get(key) == normalized
 
@@ -142,13 +147,17 @@ def apply_media_match(asset: MediaAsset, root: Path, match: dict, now: float) ->
         if target is None or not target.is_file():
             raise ValueError('File missing')
         before = source_signature(target)
-        if before != match['signature'] or target.stat().st_size != match['size']:
+        before_token = _file_stat_token(target)
+        if before_token[0] != match['size']:
             raise ValueError('File changed')
-        if asset.content_hash and not file_matches_content_identity(target, asset.content_hash):
+        if asset.content_hash:
+            if not file_matches_content_identity(target, asset.content_hash):
+                raise ValueError('File changed')
+        elif before != match['signature']:
             raise ValueError('File changed')
         identity = asset.content_hash or content_fingerprint(target)
         stat = target.stat()
-        if not identity or before != source_signature(target):
+        if not identity or _file_stat_token(target) != before_token:
             raise ValueError('File changed')
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=409, detail='A file changed after it was checked. Nothing was relinked. Check the folder again.') from exc
@@ -165,8 +174,24 @@ def apply_media_match(asset: MediaAsset, root: Path, match: dict, now: float) ->
     asset.updated_at = now
 
 
+def _stable_plan_for_hash(plan: dict) -> dict:
+    """Strip volatile filesystem inode/device values that can change between scans on SMB mounts."""
+    stable: dict = {}
+    for key, value in plan.items():
+        if key in {'plan_id', 'directory_identity'}:
+            continue
+        if key in {'matched', 'retained', 'copy_items', 'adopted'} and isinstance(value, list):
+            stable[key] = [
+                {k: v for k, v in item.items() if k != 'signature'} if isinstance(item, dict) else item
+                for item in value
+            ]
+        else:
+            stable[key] = value
+    return stable
+
+
 def relocation_plan_id(project, plan: dict) -> str:
-    payload = [project.storage_root, project.storage_path, plan]
+    payload = [project.storage_root, project.storage_path, _stable_plan_for_hash(plan)]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
