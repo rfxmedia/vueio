@@ -1,29 +1,6 @@
 <template>
   <div class="v-file-browser-controls">
-    <div class="v-view-toggle" role="group" aria-label="File view">
-      <button
-        type="button"
-        class="v-view-toggle-btn"
-        :class="{ active: viewMode === 'grid' }"
-        :aria-pressed="viewMode === 'grid'"
-        aria-label="Grid view"
-        title="Grid view"
-        @click="$emit('set-view', 'grid')"
-      >
-        <svg class="icon"><use href="#icon-grid" /></svg>
-      </button>
-      <button
-        type="button"
-        class="v-view-toggle-btn"
-        :class="{ active: viewMode === 'list' }"
-        :aria-pressed="viewMode === 'list'"
-        aria-label="List view"
-        title="List view"
-        @click="$emit('set-view', 'list')"
-      >
-        <svg class="icon"><use href="#icon-list" /></svg>
-      </button>
-    </div>
+    <VBrowserViewToggle compact :view-mode="viewMode" @set-view="$emit('set-view', $event)" />
 
     <div class="v-file-sort-group">
       <label class="v-file-sort-select" title="Sort files">
@@ -51,6 +28,7 @@
 </template>
 
 <script setup>
+import VBrowserViewToggle from './VBrowserViewToggle.vue'
 import { FILE_SORT_OPTIONS } from '../../utils/fileBrowserItems'
 
 defineProps({

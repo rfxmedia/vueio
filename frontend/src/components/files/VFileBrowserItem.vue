@@ -15,7 +15,8 @@
     <button
       type="button"
       class="v-file-primary v-file-activation"
-      :aria-label="activationLabel"
+      :aria-label="label || activationLabel"
+      :disabled="disabled"
       @click="$emit('activate', item)"
       @keydown.enter.prevent="$emit('activate', item)"
       @keydown.space.prevent="$emit('activate', item)"
@@ -41,12 +42,14 @@
           <div v-if="commentCount" class="comment-badge v-media-badge is-accent"><svg class="icon"><use href="#icon-comment" /></svg>{{ commentCount }}</div>
         </template>
 
+        <slot name="badge" />
         <div v-if="showLinkedState && item.is_linked && !isFolder" class="link-badge v-media-badge" title="Linked from storage"><svg class="icon"><use href="#icon-link" /></svg></div>
       </div>
 
       <div class="file-info">
         <div class="v-truncate file-name" :title="item.name">{{ item.name }}</div>
-        <div v-if="isFolder" class="v-text-muted file-meta v-file-meta-parts">
+        <slot v-if="$slots.meta" name="meta" />
+        <div v-else-if="isFolder" class="v-text-muted file-meta v-file-meta-parts">
           <span v-if="item.is_workspace" class="v-folder-kind is-workspace">Workspace</span>
           <span v-if="showLinkedState && item.is_linked" class="v-folder-kind">Linked</span>
           <span v-if="countLabel" class="v-folder-count">{{ countLabel }}</span>
@@ -63,7 +66,8 @@
       </div>
     </button>
 
-    <template v-if="viewMode === 'list'">
+    <slot v-if="viewMode === 'list' && $slots.columns" name="columns" />
+    <template v-else-if="viewMode === 'list'">
       <div class="v-file-list-cell is-size">{{ sizeLabel || '-' }}</div>
       <div class="v-file-list-cell is-type">{{ typeLabel }}</div>
       <div class="v-file-list-cell is-date">{{ dateLabel || '-' }}</div>
@@ -85,6 +89,8 @@ import { fileTypeLabel, fileTypeVisual, fileUploaderLabel, isAudioFile } from '.
 
 const props = defineProps({
   item: { type: Object, required: true },
+  disabled: Boolean,
+  label: String,
   viewMode: { type: String, default: 'grid' },
   thumbnailUrl: { type: String, default: '' },
   countLabel: { type: String, default: '' },

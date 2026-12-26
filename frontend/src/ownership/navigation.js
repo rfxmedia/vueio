@@ -6,6 +6,8 @@ import { isRestrictedProjectMember } from '../utils/accountAccess'
 export const navigationStoreKey = Symbol('vueio.navigationStore')
 
 export function createNavigationStore({
+  route,
+  goToReviews,
   session,
   share,
   selection,
@@ -107,6 +109,7 @@ export function createNavigationStore({
       return null
     }
 
+    if (activeModule.value === 'reviews' && route.params.reviewId) return 'reviews'
     if (activeModule.value === 'files' && currentPath.value) return 'files-parent'
     return null
   })
@@ -139,6 +142,9 @@ export function createNavigationStore({
           break
         }
         navigateProjectFolder(getParentProjectPath(), { replaceRoute: true })
+        break
+      case 'reviews':
+        goToReviews()
         break
       case 'projects':
         goToProjects()

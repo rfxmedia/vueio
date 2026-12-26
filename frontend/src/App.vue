@@ -49,10 +49,7 @@
     <!-- ════════════════════════════════════════════════════════════════════ -->
     <!-- PRIVATE REVIEWS -->
     <main v-if="activeModule === 'reviews' && currentUser && !shareMode" v-show="showMainContent" class="projects-view">
-      <ReviewsView
-        :key="currentUser.id" :projects="projects" :viewer-open="!!currentMedia"
-        :thumbnail="getThumbnailUrl" :open-version="trackerStore.openTrackerViewerVersion"
-        :compare-version="trackerStore.startTrackerVersionCompare" />
+      <ReviewsView :key="currentUser.id" />
     </main>
 
     <!-- SETTINGS MODULE -->
@@ -646,6 +643,8 @@ const {
 } = fileBrowserStore.picker
 
 provideNavigationStore(createNavigationStore({
+  route,
+  goToReviews: () => appChromeStore?.goToReviews(),
   session: sessionAuthStore,
   share: shareAccessContext,
   selection: projectTrackerSelectionStore,

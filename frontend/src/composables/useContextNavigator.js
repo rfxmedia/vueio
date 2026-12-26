@@ -10,6 +10,7 @@ import { useSessionAuthStore } from '../ownership/sessionAuth'
 import { useShareAccessContext } from '../ownership/shareAccessContext'
 import { useTrackerStore } from '../ownership/tracker'
 import { useViewerStore } from '../ownership/viewer'
+import { fileCount, reviewCover } from '../lib/reviews'
 import { getMediaKind } from '../lib/mediaEntity'
 import { fileTypeVisual, isFileBrowserEntry } from '../utils/fileBrowserItems'
 import { isRestrictedProjectMember } from '../utils/accountAccess'
@@ -496,19 +497,13 @@ function createContextNavigator() {
       reviewsAbort?.abort()
     })
   }
-  watch([activeModule, () => currentUser.value?.id, () => route.params.reviewId], ([mod]) => {
+  watch([activeModule, () => currentUser.value?.id], ([mod, userId], [, previousUserId]) => {
+    if (userId !== previousUserId) {
+      reviewsAbort?.abort()
+      reviewsList.value = []
+    }
     if (mod === 'reviews') void loadNavigatorReviews(false)
   }, { immediate: true })
-
-  function reviewCoverThumbnail(entry) {
-    const p = entry?.preview
-    if (!p?.path || (!p.is_video && !p.is_image && !p.is_model)) return ''
-    return getThumbnailUrl({
-      ...p,
-      _reviewBase: `/api/reviews/${entry.id}/versions/${p.version_id}`,
-      _projectId: p.source_project_id || null,
-    })
-  }
 
   const reviewsContext = computed(() => {
     const activeId = String(route.params.reviewId || '')
@@ -517,9 +512,9 @@ function createContextNavigator() {
       label: entry.title,
       meta: entry.open_note_count
         ? `${entry.open_note_count} open`
-        : countLabel(entry.item_count),
+        : fileCount(entry.item_count),
       icon: '#icon-video',
-      thumbnail: reviewCoverThumbnail(entry),
+      thumbnail: reviewCover(entry, getThumbnailUrl),
       tone: 'accent',
       active: Boolean(activeId) && activeId === entry.id,
       run: () => router.push(`/reviews/${entry.id}`),

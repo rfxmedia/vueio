@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -20,7 +21,7 @@ from app.services.comments import (
     resolve_attachment_target,
 )
 from app.services.comparison import comparison_file, comparison_status, prepare_comparison
-from app.services.horizons.projects import require_horizon_project_access
+from app.services.horizons.projects import list_visible_horizon_projects, require_horizon_project_access
 from app.services.media import is_image, is_video
 from app.services.media_serving import DownloadAuditSpec, serve_download, serve_file, serve_thumbnail, serve_zip_entries
 from app.services.model_annotations import MAX_ANNOTATION_TARGET_LENGTH, validate_annotation_target
@@ -79,6 +80,7 @@ def list_reviews(
     archived: bool = False,
     project_id: str | None = Query(None, max_length=128),
     q: str | None = Query(None, max_length=160),
+    sort: Literal['updated', 'title', 'oldest'] = 'updated',
     offset: int = Query(0, ge=0),
     limit: int = Query(40, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -91,9 +93,13 @@ def list_reviews(
         query = query.filter(Review.project_id == project_id)
     if q and q.strip():
         needle = q.strip().lower()
-        query = query.filter(func.lower(Review.title).contains(needle))
-    rows = query.order_by(Review.updated_at.desc(), Review.id).offset(offset).limit(limit + 1).all()
+        matching_projects = [p.id for p in list_visible_horizon_projects(db, *identity) if needle in p.title.lower()]
+        query = query.filter(or_(func.lower(Review.title).contains(needle, autoescape=True),
+                                 Review.project_id.in_(matching_projects)))
+    order = {'updated': Review.updated_at.desc(), 'oldest': Review.updated_at, 'title': func.lower(Review.title)}
+    rows = query.order_by(order[sort], Review.id).offset(offset).limit(limit + 1).all()
     return {
+        'count': query.count(),
         'reviews': summarize_reviews(db, request, identity, rows[:limit]),
         'next_offset': offset + limit if len(rows) > limit else None,
     }
