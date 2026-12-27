@@ -68,49 +68,12 @@
               :on-save="saveEditedComment"
               @cancel="cancelEditComment"
             />
-            <p v-else class="comment-text">
-              <span v-if="comment.text" class="comment-message">
-                <template v-for="(segment, segmentIndex) in comment.textSegments" :key="`${comment.id}-${segmentIndex}`">
-                  <a
-                    v-if="segment.type === 'link'"
-                    class="comment-text-link"
-                    :href="segment.href"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    @click.stop
-                  >{{ segment.text }}</a>
-                  <button
-                    v-else-if="segment.type === 'mention'"
-                    type="button"
-                    class="comment-mention-chip"
-                    :title="`Open ${segment.reference.name || segment.text}`"
-                    @click.stop="openInlineMention(comment, segment.reference)"
-                  >
-                    <svg class="icon"><use :href="pendingAttachmentIcon(segment.reference)"/></svg>
-                    <span>{{ segment.text }}</span>
-                  </button>
-                  <template v-else>{{ segment.text }}</template>
-                </template>
-              </span>
-              <span v-else-if="comment.annotation_data" class="comment-text-placeholder">Drawing annotation</span>
-            </p>
-
-            <div v-if="comment.attachments && comment.attachments.length" class="comment-attachments">
-              <template v-for="attachment in comment.attachments" :key="attachment.id">
-                <CommentVoiceNote
-                  v-if="attachment.kind === 'audio'"
-                  :attachment="attachment"
-                  :url="getCommentAttachmentUrl(comment, attachment)"
-                />
-                <CommentAttachmentCard
-                  v-else
-                  :attachment="attachment"
-                  :url="attachment.attachment_type === 'reference' ? '' : getCommentAttachmentUrl(comment, attachment)"
-                  @open="openAttachmentLightbox(comment, attachment)"
-                />
-              </template>
-            </div>
-
+            <CommentContent
+              :comment="comment"
+              :editing="editingCommentId === comment.id"
+              :get-comment-attachment-url="getCommentAttachmentUrl"
+              :on-open-attachment-lightbox="onOpenAttachmentLightbox"
+            />
           </div>
         </div>
 
@@ -154,48 +117,12 @@
                 :on-save="saveEditedComment"
                 @cancel="cancelEditComment"
               />
-              <p v-else class="comment-text">
-                <span v-if="reply.text" class="comment-message">
-                  <template v-for="(segment, segmentIndex) in reply.textSegments" :key="`${reply.id}-${segmentIndex}`">
-                    <a
-                      v-if="segment.type === 'link'"
-                      class="comment-text-link"
-                      :href="segment.href"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      @click.stop
-                    >{{ segment.text }}</a>
-                    <button
-                      v-else-if="segment.type === 'mention'"
-                      type="button"
-                      class="comment-mention-chip"
-                      :title="`Open ${segment.reference.name || segment.text}`"
-                      @click.stop="openInlineMention(reply, segment.reference)"
-                    >
-                      <svg class="icon"><use :href="pendingAttachmentIcon(segment.reference)"/></svg>
-                      <span>{{ segment.text }}</span>
-                    </button>
-                    <template v-else>{{ segment.text }}</template>
-                  </template>
-                </span>
-                <span v-else-if="reply.annotation_data" class="comment-text-placeholder">Drawing annotation</span>
-              </p>
-
-              <div v-if="reply.attachments && reply.attachments.length" class="comment-attachments">
-                <template v-for="attachment in reply.attachments" :key="attachment.id">
-                  <CommentVoiceNote
-                    v-if="attachment.kind === 'audio'"
-                    :attachment="attachment"
-                    :url="getCommentAttachmentUrl(reply, attachment)"
-                  />
-                  <CommentAttachmentCard
-                    v-else
-                    :attachment="attachment"
-                    :url="attachment.attachment_type === 'reference' ? '' : getCommentAttachmentUrl(reply, attachment)"
-                    @open="openAttachmentLightbox(reply, attachment)"
-                  />
-                </template>
-              </div>
+              <CommentContent
+                :comment="reply"
+                :editing="editingCommentId === reply.id"
+                :get-comment-attachment-url="getCommentAttachmentUrl"
+                :on-open-attachment-lightbox="onOpenAttachmentLightbox"
+              />
             </div>
           </div>
         </div>
@@ -233,7 +160,7 @@
             <div v-for="attachment in pendingCommentAttachments" :key="attachment.id" class="pending-attachment">
               <img v-if="attachment.kind === 'image' && attachment.previewUrl" :src="attachment.previewUrl" :alt="attachment.name || ''"/>
               <div v-else class="pending-attachment-file">
-                <svg class="icon"><use :href="pendingAttachmentIcon(attachment)"/></svg>
+                <svg class="icon"><use :href="commentAttachmentIcon(attachment)"/></svg>
                 <span class="pending-attachment-name">{{ attachment.name }}</span>
               </div>
               <button type="button" class="pending-attachment-remove" @click="removePendingCommentAttachment(attachment.id)">×</button>
@@ -357,7 +284,7 @@
         <div v-for="attachment in pendingCommentAttachments" :key="attachment.id" class="pending-attachment">
           <img v-if="attachment.kind === 'image' && attachment.previewUrl" :src="attachment.previewUrl" :alt="attachment.name || ''"/>
           <div v-else class="pending-attachment-file">
-            <svg class="icon"><use :href="pendingAttachmentIcon(attachment)"/></svg>
+            <svg class="icon"><use :href="commentAttachmentIcon(attachment)"/></svg>
             <span class="pending-attachment-name">{{ attachment.name }}</span>
           </div>
           <button type="button" class="pending-attachment-remove" @click="removePendingCommentAttachment(attachment.id)">×</button>
@@ -472,11 +399,10 @@ import { hasProjectItemDrag, readProjectItemDrag } from '../../lib/projectItemDr
 import { useFileBrowserStore } from '../../ownership/fileBrowser'
 import { useProjectTrackerSelectionStore } from '../../ownership/projectTrackerSelection'
 import { useShareAccessContext } from '../../ownership/shareAccessContext'
-import { getCommentAvatarStyle as getAvatarStyle, getCommentInitials as getInitials } from '../../utils/commentDisplay'
+import { commentAttachmentIcon, commentWithSegments, getCommentAvatarStyle as getAvatarStyle, getCommentInitials as getInitials } from '../../utils/commentDisplay'
 import { formatIsoTimestamp, formatLocaleDateTime, normalizeTimestamp } from '../../utils/formatters'
-import { segmentCommentText } from '../../utils/textSanitization'
 import { notify } from '../../utils/toasts'
-import CommentAttachmentCard from './CommentAttachmentCard.vue'
+import CommentContent from './CommentContent.vue'
 import CommentEditForm from './CommentEditForm.vue'
 import CommentMentionPopover from './CommentMentionPopover.vue'
 import CommentVoiceNote from './CommentVoiceNote.vue'
@@ -607,17 +533,6 @@ const projectDragTitle = computed(() => {
   return 'Mention project items'
 })
 const drawingHint = computed(() => `Drawing on ${props.isViewingModel ? 'saved 3D view' : props.isViewingVideo ? 'frame' : props.isViewingImage ? 'image' : 'document'} • Post to save`)
-function commentWithSegments(comment) {
-  const inlineReferences = (comment.attachments || []).filter(attachment => (
-    attachment?.attachment_type === 'reference' && attachment?.marker
-  ))
-  return {
-    ...comment,
-    attachments: (comment.attachments || []).filter(attachment => !attachment?.marker),
-    textSegments: segmentCommentText(comment.text, inlineReferences),
-  }
-}
-
 const commentsWithSegments = computed(() => props.comments.map(comment => ({
   ...commentWithSegments(comment),
   replies: (comment.replies || []).map(commentWithSegments),
@@ -718,14 +633,6 @@ function cancelEditComment() {
 
 async function saveEditedComment(comment, text) {
   if (await props.onUpdateComment(comment.id, text)) cancelEditComment()
-}
-
-function openAttachmentLightbox(comment, attachment) {
-  props.onOpenAttachmentLightbox(comment, attachment)
-}
-
-function openInlineMention(comment, reference) {
-  props.onOpenAttachmentLightbox(comment, reference)
 }
 
 function clearCanvas() {
@@ -878,18 +785,6 @@ function handleCommentDrop(event, composer) {
     return
   }
   insertDroppedMentions(payload.items, composer)
-}
-
-function pendingAttachmentIcon(attachment) {
-  if (attachment?.target_type === 'shot') return '#icon-video'
-  if (attachment?.target_type === 'folder') return '#icon-folder'
-  if (attachment?.target_type === 'tracker') return '#icon-project'
-  if (attachment?.target_type === 'page') return '#icon-layout'
-  if (attachment?.kind === 'pdf') return '#icon-pdf'
-  if (attachment?.kind === 'image') return '#icon-image'
-  if (attachment?.kind === 'video') return '#icon-video'
-  if (attachment?.kind === 'audio') return '#icon-mic'
-  return '#icon-file'
 }
 
 let textareaResizeFrame = 0

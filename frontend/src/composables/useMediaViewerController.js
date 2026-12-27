@@ -269,7 +269,8 @@ export function useMediaViewerController({
     if (!currentVideo.value) return null
     return {
       media: { ...currentVideo.value },
-      commentId: comment?.id || null,
+      sidebarTab: sidebarTab.value,
+      commentId: sidebarTab.value === 'brief' ? null : comment?.id || null,
       context: getCommentReferenceOriginContext?.() || {},
     }
   }
@@ -695,8 +696,8 @@ export function useMediaViewerController({
   }
 
   function handleViewerKeydown(event, { disabled = false } = {}) {
-    if (disabled || !currentVideo.value || !videoEl.value) return false
-    if (event.target?.tagName === 'TEXTAREA' || event.target?.tagName === 'INPUT') return false
+    if (disabled || event.defaultPrevented || !currentVideo.value || !videoEl.value) return false
+    if (event.target?.closest?.('textarea, input, [role="tab"], [role="tabpanel"]')) return false
     const oneFrame = 1 / (videoInfo.value.fps || 24)
     if (event.code === 'Space') {
       event.preventDefault()

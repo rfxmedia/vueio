@@ -1,3 +1,5 @@
+import { segmentCommentText } from './textSanitization'
+
 export function getCommentInitials(name) {
   if (!name) return '?'
   const parts = String(name).trim().split(/\s+/).filter(Boolean)
@@ -18,4 +20,27 @@ export function getCommentAvatarStyle(name) {
     background: getCommentAvatarFill(name),
     color: '#fff',
   }
+}
+
+export function commentWithSegments(comment) {
+  const inlineReferences = (comment.attachments || []).filter(attachment => (
+    attachment?.attachment_type === 'reference' && attachment?.marker
+  ))
+  return {
+    ...comment,
+    attachments: (comment.attachments || []).filter(attachment => !attachment?.marker),
+    textSegments: segmentCommentText(comment.text, inlineReferences),
+  }
+}
+
+export function commentAttachmentIcon(attachment) {
+  if (attachment?.target_type === 'shot') return '#icon-video'
+  if (attachment?.target_type === 'folder') return '#icon-folder'
+  if (attachment?.target_type === 'tracker') return '#icon-project'
+  if (attachment?.target_type === 'page') return '#icon-layout'
+  if (attachment?.kind === 'pdf') return '#icon-pdf'
+  if (attachment?.kind === 'image') return '#icon-image'
+  if (attachment?.kind === 'video') return '#icon-video'
+  if (attachment?.kind === 'audio') return '#icon-mic'
+  return '#icon-file'
 }

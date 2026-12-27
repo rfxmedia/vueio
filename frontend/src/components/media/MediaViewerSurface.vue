@@ -1081,8 +1081,13 @@ function scheduleMediaPanClamp() {
   })
 }
 
-watch([() => props.currentMedia?.path, () => props.currentMedia?.version_id], () => {
+// Keep the frame stable while another version of the same shot loads.
+// Resetting it to 16:9 briefly resizes the mobile sidebar and loses its scroll position.
+watch(() => props.currentMedia?._trackerShotId || props.currentMedia?.path, () => {
   imageAspect.value = 0
+})
+
+watch([() => props.currentMedia?.path, () => props.currentMedia?.version_id], () => {
   resetMediaTransform()
 })
 

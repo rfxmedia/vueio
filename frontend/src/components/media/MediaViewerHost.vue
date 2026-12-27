@@ -116,14 +116,20 @@
         :is-admin="isAdmin && !shareMode"
       />
 
+      <MediaViewerBriefPanel
+        v-else-if="sidebarTab === 'brief' && briefSource"
+        :key="briefSource.query"
+        :source="briefSource"
+      />
+
       <MediaViewerExtrasPanel
-        v-if="sidebarTab === 'extras' && extrasPanelProps"
+        v-else-if="sidebarTab === 'extras' && extrasPanelProps"
         :shot="extrasPanelProps.shot"
         :version="extrasPanelProps.version"
       />
 
       <MediaViewerCommentsPanel
-        v-if="sidebarTab === 'comments' || (sidebarTab === 'extras' && !extrasPanelProps)"
+        v-else
         :new-comment="newComment"
         :user-name-input="userNameInput"
         :drawing-color="drawingColor"
@@ -144,6 +150,7 @@ import { VTabs } from '../primitives'
 import MediaViewerToolbar from './MediaViewerToolbar.vue'
 import MediaColorPreviewMenu from './MediaColorPreviewMenu.vue'
 import MediaViewerSurface from './MediaViewerSurface.vue'
+import MediaViewerBriefPanel from './MediaViewerBriefPanel.vue'
 import MediaViewerInfoPanel from './MediaViewerInfoPanel.vue'
 import MediaViewerCommentsPanel from './MediaViewerCommentsPanel.vue'
 import { useProjectTrackerSelectionStore } from '../../ownership/projectTrackerSelection'
@@ -167,6 +174,7 @@ const props = defineProps({
   versionComparePrimaryKey: { type: String, default: '' },
   versionCompareSecondaryKey: { type: String, default: '' },
   versionCompareOverlayAvailable: { type: Boolean, default: false },
+  briefSource: { type: Object, default: null },
   extrasPanelProps: { type: Object, default: null },
   resolveViewerMediaRoutes: { type: Function, required: true },
   formatTimecode: { type: Function, required: true },

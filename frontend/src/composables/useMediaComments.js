@@ -69,7 +69,7 @@ function getCommentTargetRefs(ctx) {
   }
 }
 
-function buildCommentParams(ctx, target = {}) {
+function buildCommentParams(ctx, target = {}, refs = getCommentTargetRefs(ctx)) {
   const params = { ...target }
   if (ctx.shareMode?.value && ctx.pendingShareId?.value) {
     params.share_id = ctx.pendingShareId.value
@@ -77,7 +77,6 @@ function buildCommentParams(ctx, target = {}) {
     const projectId = getCommentProjectId(ctx)
     if (projectId) params.project_id = projectId
   }
-  const refs = getCommentTargetRefs(ctx)
   if (refs.horizons_media_asset_id) params.horizons_media_asset_id = refs.horizons_media_asset_id
   if (refs.horizons_shot_version_id) params.horizons_shot_version_id = refs.horizons_shot_version_id
   return params
@@ -155,6 +154,10 @@ function flattenCommentThreads(comments) {
   return flat
 }
 
+function sortByCreated(a, b) {
+  return (Number(a.created_at) || 0) - (Number(b.created_at) || 0) || Number(a.id) - Number(b.id)
+}
+
 function nestCommentThreads(rawComments, ctx = null) {
   const flat = flattenCommentThreads(rawComments || []).map((comment) => parseCommentAttachments(comment, ctx))
   if (!flat.length) return []
@@ -172,13 +175,6 @@ function nestCommentThreads(rawComments, ctx = null) {
       continue
     }
     roots.push(comment)
-  }
-
-  const sortByCreated = (a, b) => {
-    const aCreated = Number(a.created_at) || 0
-    const bCreated = Number(b.created_at) || 0
-    if (aCreated !== bCreated) return aCreated - bCreated
-    return (Number(a.id) || 0) - (Number(b.id) || 0)
   }
 
   const sortByTimestamp = (a, b) => {
@@ -860,6 +856,22 @@ export function useMediaComments(ctx) {
     return getVersionPreviewTarget(getBriefMediaFile(shot))
   }
 
+  function getBriefSource(shot) {
+    if (!shot || shot._review || ctx.currentVideo.value?._reviewBase) return null
+    if (ctx.shareMode?.value && !ctx.pendingShareId?.value) return null
+    const version = getBriefMediaFile(shot)
+    const target = getVersionPreviewTarget(version)
+    if (!target) return null
+    const params = buildCommentParams(ctx, { path: target.path, include_annotations: false }, target)
+    return { version, query: buildShareCredentialQuery(params, getShareCredential(ctx)) }
+  }
+
+  async function loadBrief(query, signal) {
+    const { data } = await api.get('/api/comments' + query, { signal })
+    // Match the tracker preview's posting order, independent of frame time.
+    return flattenCommentThreads(data).sort(sortByCreated).map(comment => parseCommentAttachments(comment, ctx))
+  }
+
   function getLatestPreviewTarget(shot) {
     return getVersionPreviewTarget(getLatestMediaFile(shot))
   }
@@ -1023,6 +1035,8 @@ export function useMediaComments(ctx) {
     postMediaComment,
     handleCommentClick,
     getBriefMediaFile,
+    getBriefSource,
+    loadBrief,
     loadTrackerBriefPreviews,
     getBriefPreviewText,
     isBriefPreviewEmpty,

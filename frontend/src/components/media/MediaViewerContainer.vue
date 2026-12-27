@@ -18,6 +18,7 @@
     :version-compare-primary-key="versionComparePrimaryKey"
     :version-compare-secondary-key="versionCompareSecondaryKey"
     :version-compare-overlay-available="versionCompareOverlayAvailable"
+    :brief-source="briefSource"
     :extras-panel-props="extrasPanelProps"
     :resolve-viewer-media-routes="resolveViewerMediaRoutes"
     :format-timecode="formatTimecode"
@@ -39,7 +40,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import MediaViewerHost from './MediaViewerHost.vue'
 import { useViewerStore } from '../../ownership/viewer'
 
@@ -87,6 +88,7 @@ const publicationNeedsAttention = computed(() => (
   presentation.canManageVersionPublication?.value
   && String(state.currentMedia.value?.share_state || '').trim().toLowerCase() === 'pending'
 ))
+const briefSource = computed(() => comments.getBriefSource(presentation.currentShot.value))
 // A tracker version with extras gets an Extras tab.
 const extrasPanelProps = computed(() => {
   const shot = presentation.currentShot?.value
@@ -100,8 +102,12 @@ const sidebarTabs = computed(() => [
       ? { ...tab, attention: publicationNeedsAttention.value }
       : tab
   )),
+  ...(briefSource.value ? [{ value: 'brief', label: 'Brief', icon: '#icon-file', panelId: 'viewer-brief' }] : []),
   ...(extrasPanelProps.value ? [{ value: 'extras', label: 'Extras', icon: '#icon-layers', count: extrasPanelProps.value.count }] : []),
 ])
+watch([sidebarTab, sidebarTabs], ([active, tabs]) => {
+  if (!tabs.some(tab => tab.value === active)) sidebarTab.value = 'comments'
+}, { immediate: true })
 const sidebarTabVariant = state.sidebarTabVariant
 const newComment = comments.newComment
 const userNameInput = comments.userNameInput
