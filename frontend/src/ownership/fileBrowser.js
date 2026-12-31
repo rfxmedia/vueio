@@ -61,6 +61,9 @@ export function createFileBrowserStore(ctx) {
   })
 
   const downloads = useBrowserDownloads({
+    loading: shell.loading,
+    filesError: browser.filesError,
+    projectContentsReady: workspace.projectContentsReady,
     shareMode: share.shareMode,
     pendingShareId: share.pendingShareId,
     shareAllowDownload: share.shareAllowDownload,

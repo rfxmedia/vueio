@@ -11,7 +11,9 @@ function ensureZipExtension(name) {
 
 export function zipNameFromPath(path, fallback = 'download') {
   const raw = String(path || '').split('/').filter(Boolean).pop() || fallback
-  return ensureZipExtension(sanitizeZipNamePart(raw) || fallback)
+  const name = raw.replace(/[<>:"/\\|?*\p{Cc}]+/gu, '-').replace(/\s+/g, ' ')
+    .replace(/^[ .-]+/, '').slice(0, 120).replace(/[ .-]+$/, '')
+  return ensureZipExtension(name || fallback)
 }
 
 export function zipNameFromParts(parts, fallback = 'download') {

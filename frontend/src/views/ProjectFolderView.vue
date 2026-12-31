@@ -61,7 +61,7 @@
               :item-count="browserProjectFolderItems.length + projectFileItems.length"
               :path="projectPath"
               :breadcrumbs="projectBreadcrumbs"
-              :home-path="artistWorkspaceRoot || ''"
+              :home-path="shareMode ? shareRoot : artistWorkspaceRoot || ''"
               :can-download-all="canDownloadAllProjectFolder"
               :download-busy="downloadAllProjectFolderBusy"
               @set-view="setViewMode"
@@ -376,6 +376,7 @@
               :item-count="browserProjectFolderItems.length + projectFileItems.length"
               :path="projectPath"
               :breadcrumbs="projectBreadcrumbs"
+              :home-path="shareMode ? shareRoot : ''"
               :can-download-all="canDownloadAllProjectFolder"
               :download-busy="downloadAllProjectFolderBusy"
               @set-view="setViewMode"
@@ -606,7 +607,7 @@ import { useViewerStore } from '../ownership/viewer'
 
 const { currentProject } = useProjectTrackerSelectionStore()
 const { currentUser, canEditProject: canEditProjectPermission, isRestrictedMember } = useSessionAuthStore()
-const { shareMode, shareAllowDownload } = useShareAccessContext()
+const { shareMode, shareAllowDownload, shareRoot } = useShareAccessContext()
 const fileBrowserStore = useFileBrowserStore()
 const {
   uploadDragActive: projectUploadDragActive,

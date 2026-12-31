@@ -110,10 +110,26 @@ export function useFileBrowser(ctx) {
   }
 
   function resetCredentialsForShareRoute(shareId, password = null) {
+    ctx.shareAccessError.value = ''
     ctx.shareRequestFiles.value = false
     ctx.shareTargetLabel.value = ''
     if (password || (ctx.shareAccessToken?.value && !getScopedShareAccessToken(shareId))) {
       clearShareAccessToken()
+    }
+  }
+
+  function showShareAccessError(error, { unlocking = false } = {}) {
+    const status = error.response?.status
+    ctx.activeModule.value = ''
+    ctx.sharePasswordRequired.value = status === 401
+    if (status === 401) {
+      ctx.shareAccessError.value = unlocking ? 'Incorrect password. Try again.' : ''
+    } else if (status === 403 || status === 410) {
+      ctx.shareAccessError.value = getApiErrorMessage(error, 'This share link is no longer available.')
+    } else if (status === 404) {
+      ctx.shareAccessError.value = 'This share link does not exist. Ask the sender for a new link.'
+    } else {
+      ctx.shareAccessError.value = 'Could not load the shared content. Refresh the page to try again.'
     }
   }
 
@@ -285,8 +301,7 @@ export function useFileBrowser(ctx) {
       if (!await unlockShare(shareId, password, loadToken)) return
     } catch (e) {
       if (!isCurrentShareLoad(loadToken, shareId)) return
-      ctx.sharePasswordRequired.value = true
-      ctx.shareAccessError.value = getApiErrorMessage(e, 'Invalid password')
+      showShareAccessError(e, { unlocking: true })
       return
     }
     void browserSession.switchContext({
@@ -371,10 +386,11 @@ export function useFileBrowser(ctx) {
       ctx.shareTargetLabel.value = data.path?.split('/').filter(Boolean).at(-1) || 'Shared folder'
 
       if (data.is_folder) {
+        ctx.currentProject.value = null
+        ctx.activeModule.value = 'files'
         ctx.sharedItemType.value = 'folder'
         sharedSingleFile.value = null
         if (ctx.shareRequestFiles.value) {
-          ctx.activeModule.value = 'files'
           files.value = []
           currentPath.value = data.path
           return
@@ -415,17 +431,7 @@ export function useFileBrowser(ctx) {
       }
     } catch (e) {
       if (!isCurrentShareLoad(loadToken, shareId)) return
-      if (e.response?.status === 401) {
-        ctx.sharePasswordRequired.value = true
-        ctx.shareAccessError.value = getApiErrorMessage(e, 'Password required')
-      } else if (e.response?.status === 403) {
-        ctx.shareAccessError.value = getApiErrorMessage(e, 'This share link is no longer valid')
-        ctx.sharePasswordRequired.value = true
-      } else {
-        console.error('Failed to load shared content')
-        ctx.shareAccessError.value = 'Failed to load shared content'
-        ctx.sharePasswordRequired.value = true
-      }
+      showShareAccessError(e)
     }
   }
 
@@ -438,8 +444,7 @@ export function useFileBrowser(ctx) {
       if (!await unlockShare(shareId, password, loadToken)) return
     } catch (e) {
       if (!isCurrentShareLoad(loadToken, shareId)) return
-      ctx.sharePasswordRequired.value = true
-      ctx.shareAccessError.value = getApiErrorMessage(e, 'Invalid password')
+      showShareAccessError(e, { unlocking: true })
       return
     }
     void browserSession.switchContext({
@@ -544,17 +549,7 @@ export function useFileBrowser(ctx) {
       }
     } catch (e) {
       if (!isCurrentShareLoad(loadToken, shareId)) return
-      if (e.response?.status === 401) {
-        ctx.sharePasswordRequired.value = true
-        ctx.shareAccessError.value = getApiErrorMessage(e, 'Password required')
-      } else if (e.response?.status === 403) {
-        ctx.shareAccessError.value = getApiErrorMessage(e, 'This share link is no longer valid')
-        ctx.sharePasswordRequired.value = true
-      } else {
-        console.error('Failed to load shared project content')
-        ctx.shareAccessError.value = 'Failed to load shared content'
-        ctx.sharePasswordRequired.value = true
-      }
+      showShareAccessError(e)
     }
   }
 

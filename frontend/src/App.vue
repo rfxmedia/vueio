@@ -700,6 +700,7 @@ const shareAuthModalNeeded = computed(() => Boolean(
   || shareManagementStore.shareModal.value
   || sessionAuthStore.showLogin.value
   || sharePasswordRequired.value
+  || shareAccessError.value
   || sessionAuthStore.showChangePassword.value,
 ))
 const shareAuthModalClusterLoaded = ref(false)

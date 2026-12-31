@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import PurePosixPath
 from typing import Literal
 
 from fastapi import HTTPException
@@ -10,7 +11,7 @@ from app.services.project_link_content import collect_project_virtual_zip_entrie
 from app.services.horizons.projects import get_horizon_project
 from app.services.horizons.version_publication import held_media_paths_for_project
 from app.services.projects import resolve_project_root
-from app.services.share_access import build_shared_file_info_payload, normalize_virtual_path, require_path_within_shared_root, resolve_shared_media_target
+from app.services.share_access import build_shared_file_info_payload, normalize_virtual_path, require_path_within_shared_root, require_shared_zip_path, resolve_shared_media_target
 from app.services.zip_utils import ZipEntry
 
 from app.services._project_content_gateway_impl import (
@@ -18,6 +19,7 @@ from app.services._project_content_gateway_impl import (
     ContentListResult,
     ContentRef,
     ResolvedContent,
+    _hidden_shared_entry,
     _list_shared_project_contents,
     resolve_horizons_object_share,
     settings,
@@ -128,7 +130,7 @@ class SharedProjectPolicy:
                     raise HTTPException(status_code=403, detail='This page does not grant access to the requested file')
                 refs.extend(ContentRef(namespace='page_resource', project_id=self.share.project_id, path=path, share_id=self.share.id, page_id=self.share.page_id) for path in authorized_paths)
             return refs
-        return [ContentRef(namespace='horizons_project', project_id=self.share.project_id, path=self.normalize_request_path(path, allow_empty=True), share_id=self.share.id) for path in raw_paths]
+        return [ContentRef(namespace='horizons_project', project_id=self.share.project_id, path=self.normalize_request_path(path, allow_empty=False), share_id=self.share.id) for path in raw_paths]
 
     def list_folder(self, path: str, *, include_counts: bool = False) -> ContentListResult:
         normalized = self.normalize_request_path(path, allow_empty=True)
@@ -163,9 +165,25 @@ class SharedProjectFolderPolicy(SharedProjectPolicy):
             raise HTTPException(status_code=403, detail='Access denied - path outside shared folder') from exc
 
     def assert_can_zip_roots(self, raw_paths: list[str]) -> list[ContentRef]:
+        refs = []
         for candidate in raw_paths:
-            require_path_within_shared_root(self.share.path or '', candidate or self.share.path or '')
-        return [ContentRef(namespace='horizons_project', project_id=self.share.project_id, path=self.share.path or '', share_id=self.share.id, is_folder=True)]
+            path = require_shared_zip_path(self.share.path, candidate)
+            if any(_hidden_shared_entry(part) for part in PurePosixPath(path).parts):
+                raise HTTPException(status_code=403, detail='Access denied to hidden content')
+            refs.append(ContentRef(namespace='horizons_project', project_id=self.project_id, path=path, share_id=self.share.id))
+        return refs
+
+    def collect_zip_entries(self, request: AuthorizedZipRequest) -> list[ZipEntry]:
+        project_dir = resolve_project_root(get_horizon_project(self.db, self.project_id)).resolve()
+        for ref in request.refs:
+            target = project_dir / ref.path
+            if target.resolve() != target:
+                raise HTTPException(status_code=403, detail='Access denied to symbolic links')
+        return [
+            entry for entry in super().collect_zip_entries(request)
+            if not any(_hidden_shared_entry(part) for part in PurePosixPath(entry.arcname).parts)
+            and not entry.arcname.endswith('.tracker.json')
+        ]
 
     def list_folder(self, path: str, *, include_counts: bool = False) -> ContentListResult:
         normalized = self.normalize_request_path(path, allow_empty=True)

@@ -71,6 +71,7 @@ export function useAppRouting({
     shareAccessToken,
     shareAccessTokenScope,
     sharePasswordRequired,
+    shareAccessError,
   } = share
   const { sharePasswordInput } = shareManagement
   const {
@@ -144,6 +145,7 @@ export function useAppRouting({
     if (shareAccessTokenScope) shareAccessTokenScope.value = null
     sharePasswordInput.value = ''
     sharePasswordRequired.value = false
+    shareAccessError.value = ''
     showLogin.value = false
   }
 
@@ -347,6 +349,11 @@ export function useAppRouting({
     }
 
     if (isShareRoute || isShareRouteName) {
+      if (pendingShareId.value !== params.shareId) {
+        activeModule.value = ''
+        sharePasswordInput.value = ''
+        sharePasswordRequired.value = false
+      }
       await handleShareRoute(routeName, params, route.meta)
       if (isStale()) return
       loading.value = false

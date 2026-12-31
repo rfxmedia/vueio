@@ -34,6 +34,7 @@ from app.services.media_serving import (
     stream_object_file,
 )
 from app.services.media_resolution import generated_thumbnail_cache_path_for_identity
+from app.services.naming import readable_file_name_part
 from app.services.project_content_gateway import (
     AuthorizedZipRequest,
     ContentRef,
@@ -47,7 +48,7 @@ from app.services.project_content_gateway import (
     resolve_content,
     resolve_horizons_object_share,
 )
-from app.services.share_access import normalize_virtual_path, require_path_within_shared_root, resolve_shared_media_target, validate_share
+from app.services.share_access import normalize_virtual_path, require_shared_zip_path, resolve_shared_media_target, validate_share
 from app.services.zip_utils import ZipFileIdentity, collect_boundary_zip_entries, new_zip_discovery_budget
 from app.services.model_preview import serve_model
 from app.services.comparison import comparison_file, comparison_status, resolve_comparison
@@ -443,21 +444,24 @@ def download_shared_zip(share_id: str, data: ZipDownloadRequest, background_task
         virtual_entries = policy.collect_zip_entries(AuthorizedZipRequest(refs=refs, budget=budget, discovered_identities=set()))
         if not virtual_entries:
             raise HTTPException(status_code=404, detail='No files found')
-        resolved_audit_paths = [ref.path for ref in refs]
+        requested_paths = [ref.path for ref in refs]
     else:
         budget = new_zip_discovery_budget()
         discovered_identities: set[ZipFileIdentity] = set()
         full_paths: List[Path] = []
         virtual_entries = []
+        requested_paths = []
         for candidate in data.paths:
-            normalized_candidate = normalize_virtual_path(candidate or share.path or '', allow_empty=True)
-            if share.share_type in {'folder'} and share.path:
-                normalized_candidate = require_path_within_shared_root(share.path, normalized_candidate)
+            if share.share_type == 'folder':
+                normalized_candidate = require_shared_zip_path(share.path, candidate)
+            else:
+                normalized_candidate = normalize_virtual_path(candidate or share.path or '', allow_empty=True)
             if share.share_type in {'file'} and share.path:
                 shared_file = normalize_virtual_path(share.path, allow_empty=False)
                 if normalized_candidate != shared_file:
                     raise HTTPException(status_code=403, detail='Access denied - can only access shared file')
             full_path, _cache_key = resolve_shared_media_target(share, normalized_candidate, db=db)
+            requested_paths.append(normalized_candidate)
             full_paths.append(full_path)
         for full_path in full_paths:
             virtual_entries.extend(collect_boundary_zip_entries(
@@ -469,8 +473,13 @@ def download_shared_zip(share_id: str, data: ZipDownloadRequest, background_task
             ))
         if not virtual_entries:
             raise HTTPException(status_code=404, detail='No files found')
-        resolved_audit_paths = [str(path) for path in full_paths]
     filename = data.filename or 'download.zip'
+    resource_id = share.path
+    if share.share_type in {'project-folder', 'folder'} and len(requested_paths) == 1:
+        resource_id = requested_paths[0]
+        filename = readable_file_name_part(Path(resource_id).name, 'download')
+        if not filename.lower().endswith('.zip'):
+            filename += '.zip'
     return serve_zip_entries(
         virtual_entries,
         filename,
@@ -483,11 +492,11 @@ def download_shared_zip(share_id: str, data: ZipDownloadRequest, background_task
             'project_id': share.project_id,
             'event_type': 'download_zip',
             'resource_type': share.share_type or 'shared_zip',
-            'resource_id': share.path,
+            'resource_id': resource_id,
             'resource_name': filename,
             'filename': filename,
-            'paths': data.paths,
-            'metadata': {'share_type': share.share_type, 'resolved_paths': resolved_audit_paths + [str(entry.path) for entry in virtual_entries]},
+            'paths': requested_paths,
+            'metadata': {'file_count': len(virtual_entries)},
         }),
     )
 

@@ -155,6 +155,11 @@ export function useProjectBrowser({
     return shareMode.value ? `share:${pendingShareId.value}` : `user:${getCurrentUser()?.id || ''}`
   }
 
+  const projectContentsReady = computed(() => (
+    isFolderVisible() && !projectContentsLoading.value && !projectContentsError.value
+    && loadedProjectId.value === currentProject.value?.id && loadedScope.value === accessScope()
+  ))
+
   function resetLoadedProjectContents() {
     loadedProjectId.value = ''
     loadedScope.value = ''
@@ -220,6 +225,9 @@ export function useProjectBrowser({
     })
     const query = buildShareCredentialQuery({ path, include_counts: true }, credential)
     const { data } = await api.get(`${endpoint}${query}`, { signal: controller.signal })
+    if (shareId && data.path !== path) {
+      throw new Error('The shared folder changed. Reload the page to try again.')
+    }
 
     if (!shareMode.value && isRestrictedProjectMember(getCurrentUser()) && !path) {
       const workspaceItem = (data.items || []).find((item) => item?.is_workspace && item.type === 'folder')
@@ -275,6 +283,7 @@ export function useProjectBrowser({
     }
 
     if (!options.background) {
+      loadedScope.value = ''
       projectContentsLoading.value = true
       projectContentsError.value = ''
     }
@@ -433,6 +442,7 @@ export function useProjectBrowser({
     projectFolderContext,
     artistWorkspaceRoot,
     projectContentsLoading,
+    projectContentsReady,
     projectContentsError,
     projectShortcutTrackers,
     projectPageItems,

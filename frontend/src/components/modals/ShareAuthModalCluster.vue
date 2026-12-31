@@ -227,8 +227,8 @@
   </VModal>
 
   <VModal
-    v-if="showLogin && !shareMode && !sharePasswordRequired"
-    :modelValue="showLogin && !shareMode && !sharePasswordRequired"
+    v-if="showLogin && !shareMode && !showShareAccess"
+    :modelValue="showLogin && !shareMode && !showShareAccess"
     size="sm"
     :closeable="false"
     aria-label="Sign in"
@@ -268,8 +268,8 @@
   </VModal>
 
   <VModal
-    v-if="sharePasswordRequired"
-    :modelValue="sharePasswordRequired"
+    v-if="showShareAccess"
+    :modelValue="showShareAccess"
     size="sm"
     :closeable="false"
     :aria-label="shareAccessTitle"
@@ -281,7 +281,7 @@
       <h3 class="auth-title">{{ shareAccessTitle }}</h3>
       <p class="auth-subtitle auth-subtitle-spacious">{{ shareAccessError || 'This shared content is password protected' }}</p>
 
-      <template v-if="canEnterSharePassword">
+      <template v-if="sharePasswordRequired">
         <div class="v-form-grid">
           <label class="v-field">
             <span class="v-field-label">Share password</span>
@@ -397,21 +397,20 @@ const shareResultUrl = computed(() => shareModal.value === 'project' ? projectSh
 const shareCreateTargetLabel = computed(() => shareCreateTarget.value?.name || shareCreateTarget.value?.title || shareCreateTarget.value?.path || 'Create share link')
 const shareModalTitle = computed(() => canManageProjectShares.value ? shareCreateTargetLabel.value : 'Create share link')
 const canRequestFiles = computed(() => ['folder', 'project-folder'].includes(shareCreateType.value))
+const showShareAccess = computed(() => Boolean(sharePasswordRequired.value || shareAccessError.value))
 const shareAccessLower = computed(() => (shareAccessError.value || '').toLowerCase())
 const shareLinkExpired = computed(() => shareAccessLower.value.includes('expired'))
 const shareLinkRevoked = computed(() => shareAccessLower.value.includes('revoked'))
-const shareFileUnavailable = computed(() => ['unavailable', 'deleted', 'replaced'].some(value => shareAccessLower.value.includes(value)))
 const shareAccessIcon = computed(() => {
-  if (shareFileUnavailable.value) return '#icon-file'
-  return (shareLinkExpired.value || shareLinkRevoked.value) ? '#icon-clock' : '#icon-lock'
+  if (sharePasswordRequired.value) return '#icon-lock'
+  return (shareLinkExpired.value || shareLinkRevoked.value) ? '#icon-clock' : '#icon-alert'
 })
 const shareAccessTitle = computed(() => {
+  if (sharePasswordRequired.value) return 'Password Required'
   if (shareLinkExpired.value) return 'Link Expired'
   if (shareLinkRevoked.value) return 'Link Revoked'
-  if (shareFileUnavailable.value) return 'File Unavailable'
-  return 'Password Required'
+  return 'Share Unavailable'
 })
-const canEnterSharePassword = computed(() => !shareLinkExpired.value && !shareLinkRevoked.value && !shareFileUnavailable.value)
 
 function setRequestFiles(enabled) {
   shareCreateForm.value.requestFiles = enabled

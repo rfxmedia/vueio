@@ -255,6 +255,15 @@ def require_path_within_shared_root(root_path: str | None, candidate_path: str |
     return candidate.path
 
 
+def require_shared_zip_path(root_path: str | None, candidate: str) -> str:
+    # Listings supply canonical paths. Never interpret an empty or ambiguous
+    # selection as permission to package the root.
+    path = require_path_within_shared_root(root_path, candidate)
+    if not path or path != candidate:
+        raise HTTPException(status_code=400, detail='Invalid shared folder path')
+    return path
+
+
 def record_share_access(share: ShareLink, db: Session) -> None:
     now = time.time()
     db.execute(

@@ -1,6 +1,7 @@
 import api, { buildShareCredentialQuery, getApiErrorDetail } from '../lib/api'
 import { computed, ref } from 'vue'
 
+import { isPathInsideRoot } from '../lib/browserContext'
 import { buildBrowserDownloadUrl } from '../lib/browserDownloadUrls'
 import { getBrowserResourceRefs } from '../lib/browserResourceRefs'
 import { normalizeMediaEntity } from '../lib/mediaEntity'
@@ -12,6 +13,9 @@ function hasExtension(name) {
 }
 
 export function useBrowserDownloads({
+  loading,
+  filesError,
+  projectContentsReady,
   shareMode,
   pendingShareId,
   shareAllowDownload,
@@ -91,12 +95,17 @@ export function useBrowserDownloads({
     setTimeout(() => window.URL.revokeObjectURL(url), 10_000)
   }
 
+  async function postZip(url, selection, zipName) {
+    // Packaging and transferring a folder can exceed the normal API timeout.
+    const { data } = await api.post(url, { ...selection, filename: zipName }, { responseType: 'blob', timeout: 0 })
+    triggerBlobDownload(data, zipName)
+  }
+
   async function downloadZip(paths, zipName) {
     const url = (shareMode.value && pendingShareId.value)
       ? `/api/projects/shared/${pendingShareId.value}/download-zip${buildShareCredentialQuery({}, getShareCredential())}`
       : '/api/download-zip'
-    const { data } = await api.post(url, { paths, filename: zipName }, { responseType: 'blob' })
-    triggerBlobDownload(data, zipName)
+    await postZip(url, { paths }, zipName)
   }
 
   function downloadFile(item) {
@@ -117,24 +126,20 @@ export function useBrowserDownloads({
     })
   }
 
-  async function postProjectFolderZip(url, path, zipName) {
-    const { data } = await api.post(url, { path, filename: zipName }, { responseType: 'blob' })
-    triggerBlobDownload(data, zipName)
+  function canDownloadFolder(path) {
+    if (loading.value || !path?.trim()) return false
+    if (!shareMode.value) return true
+    if (!pendingShareId.value || !shareAllowDownload.value) return false
+    return sharedItemType.value !== 'folder' || Boolean(shareRoot.value && isPathInsideRoot(path, shareRoot.value))
   }
 
-  const canDownloadAllFiles = computed(() => {
-    if (!files.value.length) return false
-    if (shareMode.value) return shareAllowDownload.value && !!currentPath.value
-    return !!currentPath.value
-  })
+  const canDownloadAllFiles = computed(() => (
+    !filesError.value && files.value.length > 0 && canDownloadFolder(currentPath.value)
+  ))
 
   async function downloadAllFilesInCurrentFolder() {
-    const targetPath = currentPath.value || (shareMode.value ? shareRoot.value : '')
-    if (!targetPath) {
-      notify('Open a folder first, then use Download All. Root-level storage downloads are intentionally disabled.')
-      return
-    }
-    if (downloadAllFilesBusy.value) return
+    if (!canDownloadAllFiles.value || downloadAllFilesBusy.value) return
+    const targetPath = currentPath.value
 
     downloadAllFilesBusy.value = true
     try {
@@ -147,43 +152,33 @@ export function useBrowserDownloads({
     }
   }
 
-  const canDownloadAllProjectFolder = computed(() => {
-    if (!currentProject.value) return false
-    if (shareMode.value && sharedItemType.value === 'folder') {
-      return shareAllowDownload.value && !!shareRoot.value
-    }
-    if (!projectPath.value) return false
-    if (shareMode.value && !shareAllowDownload.value) return false
-    return projectFolderItems.value.length > 0 || projectFileItems.value.length > 0
-  })
+  const canDownloadAllProjectFolder = computed(() => (
+    projectContentsReady.value && canDownloadFolder(projectPath.value)
+    && (projectFolderItems.value.length > 0 || projectFileItems.value.length > 0)
+  ))
 
   function canDownloadProjectFolderItem(item) {
-    if (!item || item.type !== 'folder' || !currentProject.value) return false
-    if (shareMode.value) return shareAllowDownload.value
-    return true
+    return item?.type === 'folder' && projectContentsReady.value && canDownloadFolder(item.path)
   }
 
   async function downloadProjectFolder(targetPath, fallbackName) {
     const projectId = currentProject.value?.id
-    if (!projectId || !targetPath) {
-      notify('Open a project folder first, then use Download All.')
-      return
-    }
-    if (downloadAllProjectFolderBusy.value) return
+    if (!projectId || downloadAllProjectFolderBusy.value || !projectContentsReady.value || !canDownloadFolder(targetPath)) return
+    if (targetPath !== projectPath.value && !projectFolderItems.value.some(item => item.path === targetPath)) return
 
     const zipName = zipNameFromPath(targetPath, fallbackName || 'project')
     downloadAllProjectFolderBusy.value = true
     try {
-      if (shareMode.value && pendingShareId.value) {
+      if (shareMode.value) {
         await downloadZip([targetPath], zipName)
         return
       }
 
       try {
-        await postProjectFolderZip(`/api/horizons/projects/${projectId}/folder-zip`, targetPath, zipName)
+        await postZip(`/api/horizons/projects/${projectId}/folder-zip`, { path: targetPath }, zipName)
       } catch (error) {
         if (![404, 409].includes(error?.response?.status)) throw error
-        await postProjectFolderZip(`/api/projects/${projectId}/folder-zip`, targetPath, zipName)
+        await postZip(`/api/projects/${projectId}/folder-zip`, { path: targetPath }, zipName)
       }
     } catch (error) {
       console.error('Failed to download project folder package')
@@ -194,10 +189,8 @@ export function useBrowserDownloads({
   }
 
   async function downloadCurrentProjectFolder() {
-    const targetPath = shareMode.value && sharedItemType.value === 'folder'
-      ? shareRoot.value
-      : projectPath.value
-    await downloadProjectFolder(targetPath, currentProject.value?.title || 'project')
+    if (!canDownloadAllProjectFolder.value) return
+    await downloadProjectFolder(projectPath.value, currentProject.value?.title || 'project')
   }
 
   return {

@@ -571,6 +571,10 @@ def _horizons_virtual_folder_exists(project_id: str, path: str, db: Session, *, 
     source_assets = assets if assets is not None else list_visible_horizon_media_assets(db, project_id)
     return bool(normalized_path) and any(normalize_virtual_path(asset.file_path, allow_empty=True).startswith(prefix) for asset in source_assets if getattr(asset, 'file_path', None) and getattr(asset, 'storage_scope', None) != 'media_root')
 
+def _hidden_shared_entry(name: str) -> bool:
+    return name.startswith('.') or name in HIDDEN_SHARED_FOLDERS or name == 'project.json'
+
+
 def _list_shared_project_contents(db: Session, share, path: str, *, include_counts: bool = False) -> ContentListResult:
     project = get_horizon_project(db, share.project_id)
     project_dir = resolve_project_root(project)
@@ -639,9 +643,17 @@ def _list_shared_project_contents(db: Session, share, path: str, *, include_coun
     shared_asset_by_path = _horizon_asset_map_by_path(all_visible_assets)
     items: list[dict] = []
     if target.exists() and target.is_dir():
+        # A folder can receive files directly on disk before the owner opens it
+        # in Vue.io. Listing a share must not register or publish media.
+        include_disk_files = (
+            share.share_type == 'project-folder'
+            and target.resolve() == project_dir.resolve() / path
+            and not any(_hidden_shared_entry(part) for part in Path(path).parts)
+        )
+        generated_paths = {asset.file_path for asset in all_visible_assets if get_media_asset_kind(asset.storage_scope) == 'generated'}
         pending_files: list[tuple[Path, str, object | None]] = []
         for entry in sorted(target.iterdir(), key=lambda item: (item.is_symlink() or not item.is_dir(), item.name.lower())):
-            if entry.is_symlink() or entry.name.startswith('.') or entry.name in HIDDEN_SHARED_FOLDERS or entry.name == 'project.json':
+            if entry.is_symlink() or _hidden_shared_entry(entry.name):
                 continue
             rel_path = str(entry.relative_to(project_dir))
             if entry.is_dir():
@@ -655,10 +667,11 @@ def _list_shared_project_contents(db: Session, share, path: str, *, include_coun
                     pass
             else:
                 horizon_asset = shared_asset_by_path.get(rel_path)
-                if horizon_asset and str(horizon_asset.id) in held_asset_ids:
+                if (horizon_asset and str(horizon_asset.id) in held_asset_ids) or (held_paths and entry.resolve() in held_paths):
                     continue
                 if not horizon_asset and not (shared_page and page_allows_path(shared_page, rel_path)):
-                    continue
+                    if not include_disk_files or not entry.is_file() or rel_path in generated_paths:
+                        continue
                 pending_files.append((entry, rel_path, horizon_asset))
         if pending_files:
             unique_versions = batch_unique_shot_version_ids(
